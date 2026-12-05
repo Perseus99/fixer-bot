@@ -201,3 +201,30 @@ def weather(season: str | None = None):
         out["strange"] = {"cond": name, "duration": _duration(STRANGE[d(10) - 1][1])}
     return out
 
+
+# Weather effects, summarized from Interface RED Vol. 2 pp.18-19.
+TEMP_EFFECT = {
+    "cold": "Exposure (CP:R p.181) if outside or unheated most of the day without proper gear.",
+    "cool": "Comfortable. No effect.",
+    "warm": "Comfortable. No effect.",
+    "hot": "Armor Penalty to REF, DEX and MOVE is 1 worse (e.g. -2 becomes -3).",
+}
+COND_EFFECT = {
+    "Clear": "No effect.",
+    "Overcast": "No effect.",
+    "Light Rain": "Slick surfaces. GM may apply -1 to fitting Checks (climbing, driving).",
+    "Light Rain/Sleet": "Slick surfaces. GM may apply -1 to fitting Checks (climbing, driving).",
+    "Heavy Rain": "Slick and low visibility. GM may apply -2 to fitting Checks (Perception, ranged attacks).",
+    "Heavy Rain/Sleet": "Slick and low visibility. GM may apply -2 to fitting Checks (Perception, ranged attacks).",
+    "Radioactive Windstorm": "Unprotected (no Radiation Suit): exposed to high level radiation (CP:R p.181). Bursts last 1d6 Rounds.",
+    "Ash Storm": "Over 1 min without Nasal Filters/Anti-Smog Mask: as a Vial of Poison (CP:R p.355) plus Foreign Object Critical Injury (no Bonus Damage). GM may apply -2.",
+    "Flooding": "Streets: a few inches. Below ground: deep. Wading uses 'other form of movement' (CP:R p.169).",
+    "Blood Rain": "Roll 1d6. 1-3: acts as Acid Rain. 4-6: once per minute unprotected, as a Vial of Biotoxin (CP:R p.355). GM may apply -1.",
+    "Acid Rain": "Each full minute without protection: ablate all worn armor by 1 SP.",
+    "Deadly Thunderstorm": "Every 10 min GM rolls 1d6. 4-6: lightning hits the tallest structure or Character for 6d6 plus a flashbang effect. GM may apply -2.",
+    "Inversion Smog": "Over 1 min without Nasal Filters/Anti-Smog Mask: as a Vial of Poison (CP:R p.355). GM may apply -4.",
+    "Cold Snap": "Below freezing (overrides Temperature). Exposure rules apply (CP:R p.181). Black ice: GM may apply -2 on icy surfaces.",
+    "Heat Wave": "Low 100s-110s°F (overrides Temperature). Exposure rules apply. Armor Penalty to REF, DEX and MOVE is 2 worse.",
+    "Dust Storm": "Over 5 min without Nasal Filters/Anti-Smog Mask: Foreign Object Critical Injury (no Bonus Damage). GM may apply -2.",
+    "Blackout": "Power out across 1d10 blocks: no electricity without a generator, and Agents can't call or reach the Data Pool.",
+}
