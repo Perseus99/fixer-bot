@@ -44,16 +44,20 @@ def roll(expr: str):
             continue
         dice = [d(sides) for _ in range(n)]
         sub = sum(dice)
+        extra_txt = ""
         if n == 1 and sides == 10 and dice[0] in (1, 10) and explode is None:
             extra = d(10)
             if dice[0] == 10:
                 sub += extra
                 explode = f"+{extra}"
+                extra_txt = f" + 1d10 [{extra}]"
             else:
                 sub -= extra
                 explode = f"−{extra}"
+                extra_txt = f" − 1d10 [{extra}]"
         total += sign * sub
         part = f"{'-' if sign < 0 else '+'} {n}d{sides} [{', '.join(map(str, dice))}]"
+        part += extra_txt
         parts.append(part)
     text = " ".join(parts)
     text = text[2:] if text.startswith("+ ") else text
