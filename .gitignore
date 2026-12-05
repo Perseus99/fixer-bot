@@ -1,0 +1,17 @@
+# Secrets: never commit these
+.env
+google-key.json
+*.key
+*.pem
+
+# Runtime data
+links.json
+fights.json
+fights.json.tmp
+portraits/
+
+# Python
+__pycache__/
+*.pyc
+venv/
+.venv/
