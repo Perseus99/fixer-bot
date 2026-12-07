@@ -102,6 +102,18 @@ async def check(i: discord.Interaction, dice_expr: str, comment: str = ""):
     await i.response.send_message(embed=e)
 
 
+@bot.tree.command(name="dice", description="Plain dice roll, e.g. 2d6+3 (no explosions)")
+@app_commands.describe(dice_expr="Dice, e.g. 2d6+3 or 1d100", comment="What it's for (optional)")
+@app_commands.rename(dice_expr="dice")
+async def plain_dice(i: discord.Interaction, dice_expr: str, comment: str = ""):
+    r = dice.damage(dice_expr)  # plain sum, no exploding
+    if not r:
+        return await i.response.send_message(BAD.format(dice_expr), ephemeral=True)
+    e = base_embed(i, header("DICE", comment), CYAN)
+    e.description = big(r["total"]) + f"`{r['text']}`"
+    await i.response.send_message(embed=e)
+
+
 @bot.tree.command(name="attack", description="Attack + damage; rolls a Critical Injury on 2+ sixes")
 @app_commands.describe(attack="Attack dice, e.g. 1d10+14", damage="Damage dice, e.g. 3d6", target="Body or Head (Aimed Shot)", comment="Weapon/target (optional)")
 @app_commands.choices(target=TARGETS)
@@ -245,6 +257,10 @@ async def help_cmd(i: discord.Interaction):
         "• **dice**: e.g. `1d10+12` (STAT 6 + Skill 6 = 12)\n"
         "• **comment**: what it's for, e.g. `Stealth`\n"
         "A natural 10 adds another d10; a natural 1 subtracts one."), inline=False)
+    e.add_field(name="🎯 /dice", value=(
+        "Plain dice, no special rules.\n"
+        "• **dice**: e.g. `2d6+3` or `1d100`\n"
+        "• **comment**: optional"), inline=False)
     e.add_field(name="🔫 /attack", value=(
         "Attack and damage in one go.\n"
         "• **attack**: e.g. `1d10+14` (REF + weapon skill)\n"
