@@ -110,7 +110,7 @@ def _read(sheet_id: str) -> dict:
         wn, hit, dmg = (row + ["", "", ""])[:3]
         if wn and str(wn) != "None":
             weapons.append((str(wn), _num(hit) or 0, str(dmg)))
-    return {"name": name, "roles": roles, "skills": skills, "weapons": weapons}
+    return {"id": sheet_id, "name": name, "roles": roles, "skills": skills, "weapons": weapons}
 
 
 async def read(sheet_id: str) -> dict:

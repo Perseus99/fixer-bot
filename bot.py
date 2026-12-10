@@ -194,7 +194,7 @@ async def check(i: discord.Interaction, dice_expr: str | None = None, skill: str
     if ch:
         by_line(e, i, ch, player)
     e.description = big(r["total"]) + f"`{r['text']}`" + explode_line(r)
-    await i.response.send_message(embed=e, ephemeral=secret)
+    await send(i, e, ch, ephemeral=secret)
 
 
 @bot.tree.command(name="dice", description="Plain dice roll, e.g. 2d6+3 (no explosions)")
@@ -246,7 +246,57 @@ async def attack(i: discord.Interaction, target: app_commands.Choice[str], weapo
     e.add_field(name=f"💥 DAMAGE ({target.name})", value=big(dmg["total"]) + f"`{dmg['text']}`", inline=True)
     if dmg["crit"]:
         e.add_field(name="\u200b", value=crit_table(dice.crit(target.value), target.name), inline=False)
-    await i.response.send_message(embed=e)
+    await send(i, e, ch)
+
+
+# ---------- portraits ----------
+PORTRAIT_DIR = "portraits"
+IMG_TYPES = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp"}
+
+
+def portrait_path(sheet_id: str):
+    for ext in IMG_TYPES.values():
+        p = os.path.join(PORTRAIT_DIR, f"{sheet_id}.{ext}")
+        if os.path.exists(p):
+            return p
+    return None
+
+
+async def send(i: discord.Interaction, e: discord.Embed, ch=None, ephemeral: bool = False):
+    """Send an embed, adding the character's portrait as a thumbnail if there is one."""
+    path = portrait_path(ch["id"]) if ch else None
+    if path:
+        fname = "portrait" + os.path.splitext(path)[1]
+        e.set_thumbnail(url=f"attachment://{fname}")
+        return await i.response.send_message(embed=e, file=discord.File(path, filename=fname), ephemeral=ephemeral)
+    await i.response.send_message(embed=e, ephemeral=ephemeral)
+
+
+@bot.tree.command(name="portrait", description="Set your character's picture (leave empty to remove it)")
+@app_commands.describe(image="PNG/JPG/GIF/WEBP, max 8 MB")
+async def portrait(i: discord.Interaction, image: discord.Attachment | None = None):
+    sid = sheets.get_link(i.user.id) if SHEETS_ON else None
+    if not sid:
+        return await i.response.send_message("Link your sheet first with `/link`.", ephemeral=True)
+    os.makedirs(PORTRAIT_DIR, exist_ok=True)
+    old = portrait_path(sid)
+    if image is None:
+        if old:
+            os.remove(old)
+        return await i.response.send_message("🗑️ Portrait removed.", ephemeral=True)
+    ext = IMG_TYPES.get((image.content_type or "").split(";")[0])
+    if not ext:
+        return await i.response.send_message("Please upload a PNG, JPG, GIF or WEBP image.", ephemeral=True)
+    if image.size > 8 * 1024 * 1024:
+        return await i.response.send_message("That image is over 8 MB. Try a smaller one.", ephemeral=True)
+    data = await image.read()
+    if old:
+        os.remove(old)
+    with open(os.path.join(PORTRAIT_DIR, f"{sid}.{ext}"), "wb") as f:
+        f.write(data)
+    e = discord.Embed(title="▓▒░ PORTRAIT SAVED ░▒▓", color=CYAN, description="This now shows on your rolls.")
+    e.set_footer(text=FOOTER)
+    await send(i, e, {"id": sid}, ephemeral=True)
 
 
 # ---------- linking ----------
@@ -317,7 +367,7 @@ async def hustle(i: discord.Interaction, role: app_commands.Choice[str] | None =
         by_line(e, i, ch, player)
     e.description = f"```ansi\n\u001b[1;33m  ▶ {eb}eb\u001b[0m\n```*{what}*\n`1d6 [{roll}]`"
     e.set_footer(text=f"{FOOTER} // One week (7 free days). Add the eddies to your Ledger.")
-    await i.response.send_message(embed=e)
+    await send(i, e, ch)
 
 
 @bot.tree.command(name="crit", description="Roll on the Critical Injury table")
@@ -445,6 +495,9 @@ async def help_cmd(i: discord.Interaction):
     e.add_field(name="🔗 /link  ·  /sheet", value=(
         "Connect your character sheet once: share it with the bot (Viewer), then `/link` + the sheet's URL.\n"
         "`/sheet` shows who you're linked to."), inline=False)
+    e.add_field(name="🖼️ /portrait", value=(
+        "• **image**: upload a PNG/JPG of your character. It shows on your rolls.\n"
+        "Run `/portrait` with no image to remove it."), inline=False)
     e.add_field(name="🎲 /check", value=(
         "• **skill**: pick from your sheet, e.g. `Handgun`. The bot adds your BASE + 1d10.\n"
         "• or **dice**: e.g. `1d10+12` (STAT 6 + Skill 6 = 12)\n"
