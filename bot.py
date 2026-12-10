@@ -9,10 +9,14 @@ from discord import app_commands
 from dotenv import load_dotenv
 
 import dice
+import hustle as hustle_tbl
+import sheets
 
 load_dotenv()
 TOKEN = os.environ["DISCORD_TOKEN"]
 GUILD_ID = os.environ.get("GUILD_ID")  # optional: instant command sync to one server
+GM_ROLE = os.environ.get("GM_ROLE", "Storyteller")  # Discord role allowed to roll for players
+SHEETS_ON = os.path.exists(sheets.KEY_FILE)
 
 RED = discord.Color.from_rgb(255, 0, 60)
 DARK_RED = discord.Color.from_rgb(120, 0, 20)
@@ -90,16 +94,107 @@ def crit_table(c: dict, target: str) -> str:
     return "```ansi\n" + "\n".join(lines) + "\n```"
 
 
-@bot.tree.command(name="check", description="Roll dice, e.g. 1d10+12")
-@app_commands.describe(dice_expr="Dice, e.g. 1d10+12", comment="What it's for (optional)")
+# ---------- sheet helpers ----------
+import time
+
+_cache: dict = {}  # user_id -> (time, character) for autocomplete
+
+
+def is_gm(i: discord.Interaction) -> bool:
+    m = i.user
+    return bool(getattr(m, "guild_permissions", None) and m.guild_permissions.manage_guild) or any(
+        r.name == GM_ROLE for r in getattr(m, "roles", []))
+
+
+async def character_for(i: discord.Interaction, player: discord.Member | None):
+    """Return (character, error). Reads the sheet of `player` (GM only) or the caller."""
+    if not SHEETS_ON:
+        return None, "Sheet linking isn't set up on this bot yet."
+    who = player or i.user
+    if player and player.id != i.user.id and not is_gm(i):
+        return None, f"Only the GM ({GM_ROLE}) can roll for another player."
+    sid = sheets.get_link(who.id)
+    if not sid:
+        return None, f"{who.display_name} hasn't linked a sheet. Use `/link` first."
+    try:
+        ch = await sheets.read(sid)
+    except Exception:
+        return None, "Couldn't read that sheet. Is it shared with the bot? (see `/link`)"
+    _cache[who.id] = (time.time(), ch)
+    return ch, None
+
+
+async def cached(i: discord.Interaction):
+    who = getattr(i.namespace, "player", None) or i.user
+    hit = _cache.get(who.id)
+    if hit and time.time() - hit[0] < 120:
+        return hit[1]
+    sid = sheets.get_link(who.id) if SHEETS_ON else None
+    if not sid:
+        return None
+    try:
+        ch = await sheets.read(sid)
+    except Exception:
+        return None
+    _cache[who.id] = (time.time(), ch)
+    return ch
+
+
+async def skill_auto(i: discord.Interaction, current: str):
+    ch = await cached(i)
+    if not ch:
+        return []
+    names = [disp for _, (disp, base) in ch["skills"].items() if current.lower() in disp.lower()]
+    return [app_commands.Choice(name=f"{n} (+{ch['skills'][sheets.norm(n)][1]})", value=n) for n in names[:25]]
+
+
+async def weapon_auto(i: discord.Interaction, current: str):
+    ch = await cached(i)
+    if not ch:
+        return []
+    return [app_commands.Choice(name=f"{w} (+{h}, {d})"[:100], value=w)
+            for w, h, d in ch["weapons"] if current.lower() in w.lower()][:25]
+
+
+def by_line(e: discord.Embed, i: discord.Interaction, ch: dict, player):
+    note = f"🗂️ {ch['name']}"
+    if player and player.id != i.user.id:
+        note += f" (rolled by GM for {player.display_name})"
+    e.set_author(name=note, icon_url=(player or i.user).display_avatar.url)
+
+
+@bot.tree.command(name="check", description="Roll dice (1d10+12) or a skill from your linked sheet")
+@app_commands.describe(dice_expr="Dice, e.g. 1d10+12 (leave empty if using skill)",
+                       skill="Skill from your linked sheet, e.g. Handgun", mod="Extra modifier, e.g. -2",
+                       comment="What it's for (optional)", player="GM only: roll from this player's sheet",
+                       secret="Only you see the result")
 @app_commands.rename(dice_expr="dice")
-async def check(i: discord.Interaction, dice_expr: str, comment: str = ""):
+@app_commands.autocomplete(skill=skill_auto)
+async def check(i: discord.Interaction, dice_expr: str | None = None, skill: str | None = None, mod: int = 0,
+                comment: str = "", player: discord.Member | None = None, secret: bool = False):
+    ch = None
+    if skill:
+        ch, err = await character_for(i, player)
+        if err:
+            return await i.response.send_message(err, ephemeral=True)
+        key = sheets.find(list(ch["skills"]), sheets.norm(skill))
+        if not key:
+            return await i.response.send_message(f"No skill like `{skill}` on {ch['name']}'s sheet.", ephemeral=True)
+        disp, base = ch["skills"][key]
+        dice_expr = f"1d10+{base}" + (f"{mod:+d}" if mod else "")
+        comment = comment or disp
+    elif not dice_expr:
+        return await i.response.send_message("Give either `dice` (like `1d10+12`) or `skill`.", ephemeral=True)
+    elif mod:
+        dice_expr += f"{mod:+d}"
     r = dice.roll(dice_expr)
     if not r:
         return await i.response.send_message(BAD.format(dice_expr), ephemeral=True)
     e = base_embed(i, header("SKILL CHECK", comment), roll_color(r))
+    if ch:
+        by_line(e, i, ch, player)
     e.description = big(r["total"]) + f"`{r['text']}`" + explode_line(r)
-    await i.response.send_message(embed=e)
+    await i.response.send_message(embed=e, ephemeral=secret)
 
 
 @bot.tree.command(name="dice", description="Plain dice roll, e.g. 2d6+3 (no explosions)")
@@ -115,18 +210,113 @@ async def plain_dice(i: discord.Interaction, dice_expr: str, comment: str = ""):
 
 
 @bot.tree.command(name="attack", description="Attack + damage; rolls a Critical Injury on 2+ sixes")
-@app_commands.describe(attack="Attack dice, e.g. 1d10+14", damage="Damage dice, e.g. 3d6", target="Body or Head (Aimed Shot)", comment="Weapon/target (optional)")
+@app_commands.describe(target="Body or Head (Aimed Shot)", weapon="Weapon from your linked sheet",
+                       attack="Attack dice, e.g. 1d10+14 (if no weapon)", damage="Damage dice, e.g. 3d6 (if no weapon)",
+                       mod="Extra attack modifier, e.g. -8 for Aimed Shot", comment="Weapon/target (optional)",
+                       player="GM only: attack with this player's sheet")
 @app_commands.choices(target=TARGETS)
-async def attack(i: discord.Interaction, attack: str, damage: str, target: app_commands.Choice[str], comment: str = ""):
+@app_commands.autocomplete(weapon=weapon_auto)
+async def attack(i: discord.Interaction, target: app_commands.Choice[str], weapon: str | None = None,
+                 attack: str | None = None, damage: str | None = None, mod: int = 0, comment: str = "",
+                 player: discord.Member | None = None):
+    ch = None
+    if weapon:
+        ch, err = await character_for(i, player)
+        if err:
+            return await i.response.send_message(err, ephemeral=True)
+        key = sheets.find([w for w, _, _ in ch["weapons"]], weapon)
+        if not key:
+            return await i.response.send_message(f"No weapon like `{weapon}` on {ch['name']}'s sheet.", ephemeral=True)
+        wn, hit, dmg_expr = next(w for w in ch["weapons"] if w[0] == key)
+        attack = attack or f"1d10+{hit}"
+        damage = damage or dmg_expr
+        comment = comment or wn
+    if not attack or not damage:
+        return await i.response.send_message("Give a `weapon` from your sheet, or both `attack` and `damage`.", ephemeral=True)
+    if mod:
+        attack += f"{mod:+d}"
     a = dice.roll(attack)
     dmg = dice.damage(damage)
     if not a or not dmg:
         return await i.response.send_message(BAD.format(attack if not a else damage), ephemeral=True)
     e = base_embed(i, header("ATTACK", comment), roll_color(a) if a["explode"] else RED)
+    if ch:
+        by_line(e, i, ch, player)
     e.add_field(name="🎯 TO HIT", value=big(a["total"]) + f"`{a['text']}`" + explode_line(a), inline=True)
     e.add_field(name=f"💥 DAMAGE ({target.name})", value=big(dmg["total"]) + f"`{dmg['text']}`", inline=True)
     if dmg["crit"]:
-        e.add_field(name="​", value=crit_table(dice.crit(target.value), target.name), inline=False)
+        e.add_field(name="\u200b", value=crit_table(dice.crit(target.value), target.name), inline=False)
+    await i.response.send_message(embed=e)
+
+
+# ---------- linking ----------
+@bot.tree.command(name="link", description="Link your character sheet (Google Sheets) to your Discord account")
+@app_commands.describe(sheet_url="Your sheet's link (share it with the bot's email first)")
+async def link(i: discord.Interaction, sheet_url: str):
+    if not SHEETS_ON:
+        return await i.response.send_message("Sheet linking isn't set up on this bot yet.", ephemeral=True)
+    sid = sheets.sheet_id_from(sheet_url)
+    if not sid:
+        return await i.response.send_message("That doesn't look like a Google Sheets link.", ephemeral=True)
+    await i.response.defer(ephemeral=True)
+    try:
+        ch = await sheets.read(sid)
+    except Exception:
+        return await i.followup.send(
+            f"I can't open that sheet. In Google Sheets click **Share**, add\n`{sheets.service_email()}`\n"
+            "as **Viewer**, then run `/link` again.", ephemeral=True)
+    sheets.set_link(i.user.id, sid)
+    _cache[i.user.id] = (time.time(), ch)
+    roles = ", ".join(f"{r} {k}" for r, k in ch["roles"]) or "no Role set"
+    await i.followup.send(f"✅ Linked to **{ch['name']}** ({roles}). Try `/check skill:` now.", ephemeral=True)
+
+
+@bot.tree.command(name="sheet", description="Show which character you're linked to")
+@app_commands.describe(player="GM only: check this player's link")
+async def sheet(i: discord.Interaction, player: discord.Member | None = None):
+    await i.response.defer(ephemeral=True)
+    who = player or i.user
+    sid = sheets.get_link(who.id) if SHEETS_ON else None
+    if not sid:
+        return await i.followup.send(f"{who.display_name} isn't linked. Use `/link`.", ephemeral=True)
+    ch, err = await character_for(i, player)
+    if err:
+        return await i.followup.send(err, ephemeral=True)
+    roles = ", ".join(f"{r} (Rank {k})" for r, k in ch["roles"]) or "no Role set"
+    await i.followup.send(
+        f"🗂️ **{ch['name']}**: {roles}\n{len(ch['skills'])} skills, {len(ch['weapons'])} weapons\n"
+        f"<https://docs.google.com/spreadsheets/d/{sid}>", ephemeral=True)
+
+
+# ---------- hustle ----------
+@bot.tree.command(name="hustle", description="Roll a week of Hustle (needs 7 free days). Core p.381")
+@app_commands.describe(role="Your Role (auto from linked sheet)", rank="Role Ability Rank (auto from linked sheet)",
+                       player="GM only: hustle for this player")
+@app_commands.choices(role=[app_commands.Choice(name=r, value=r) for r in hustle_tbl.ROLES])
+async def hustle(i: discord.Interaction, role: app_commands.Choice[str] | None = None,
+                 rank: app_commands.Range[int, 1, 10] | None = None, player: discord.Member | None = None):
+    ch = None
+    if role is None or rank is None:
+        ch, err = await character_for(i, player)
+        if err:
+            return await i.response.send_message(err + " Or pick `role` and `rank` yourself.", ephemeral=True)
+        roles = [(hustle_tbl.ROLES[[x.lower() for x in hustle_tbl.ROLES].index(r.lower())], k)
+                 for r, k in ch["roles"] if r.lower() in [x.lower() for x in hustle_tbl.ROLES]]
+        if role:
+            roles = [x for x in roles if x[0] == role.value] or [(role.value, rank or 1)]
+        if not roles:
+            return await i.response.send_message("No Role found on your sheet. Pick `role` and `rank`.", ephemeral=True)
+        rname, rrank = max(roles, key=lambda x: x[1])  # highest-ranked Role
+        rrank = rank or rrank or 1
+    else:
+        rname, rrank = role.value, rank
+    roll = dice.d(6)
+    what, eb = hustle_tbl.hustle(rname, rrank, roll)
+    e = base_embed(i, header("HUSTLE", f"{rname} Rank {rrank}"), YELLOW if eb >= 500 else (DARK_RED if eb == 0 else RED))
+    if ch:
+        by_line(e, i, ch, player)
+    e.description = f"```ansi\n\u001b[1;33m  ▶ {eb}eb\u001b[0m\n```*{what}*\n`1d6 [{roll}]`"
+    e.set_footer(text=f"{FOOTER} // One week (7 free days). Add the eddies to your Ledger.")
     await i.response.send_message(embed=e)
 
 
@@ -252,22 +442,27 @@ def _ub(text: str) -> str:
 async def help_cmd(i: discord.Interaction):
     e = discord.Embed(title="▓▒░ FIXER BOT // HOW TO ROLL ░▒▓", color=CYAN,
         description="Type `/` and pick a command. Discord shows a box for each input.")
+    e.add_field(name="🔗 /link  ·  /sheet", value=(
+        "Connect your character sheet once: share it with the bot (Viewer), then `/link` + the sheet's URL.\n"
+        "`/sheet` shows who you're linked to."), inline=False)
     e.add_field(name="🎲 /check", value=(
-        "Any roll. Most checks are **1d10 + STAT + Skill**.\n"
-        "• **dice**: e.g. `1d10+12` (STAT 6 + Skill 6 = 12)\n"
-        "• **comment**: what it's for, e.g. `Stealth`\n"
+        "• **skill**: pick from your sheet, e.g. `Handgun`. The bot adds your BASE + 1d10.\n"
+        "• or **dice**: e.g. `1d10+12` (STAT 6 + Skill 6 = 12)\n"
+        "• **mod**: extra +/-, **comment**: what it's for\n"
         "A natural 10 adds another d10; a natural 1 subtracts one."), inline=False)
     e.add_field(name="🎯 /dice", value=(
         "Plain dice, no special rules.\n"
         "• **dice**: e.g. `2d6+3` or `1d100`\n"
         "• **comment**: optional"), inline=False)
     e.add_field(name="🔫 /attack", value=(
-        "Attack and damage in one go.\n"
-        "• **attack**: e.g. `1d10+14` (REF + weapon skill)\n"
-        "• **damage**: your weapon's damage, e.g. `3d6`\n"
         "• **target**: Body, or Head for an Aimed Shot\n"
+        "• **weapon**: pick from your sheet (to hit + damage are filled in)\n"
+        "• or **attack** `1d10+14` + **damage** `3d6` by hand\n"
         "Two or more 6s on damage rolls a Critical Injury automatically.\n"
         "Your GM tells you if you hit."), inline=False)
+    e.add_field(name="💰 /hustle", value=(
+        "A week of side work (needs 7 free days). Uses your Role + Rank from your sheet, "
+        "or pick them. Add the eddies to your Ledger."), inline=False)
     e.add_field(name="☠️ /crit", value="Rolls a Critical Injury. Pick **Body** or **Head**.", inline=False)
     e.add_field(name="📻 /weather", value="Night City forecast. **season** is optional (random if empty).", inline=False)
     e.set_footer(text="Not sure what to roll? Ask your GM. // " + FOOTER)
