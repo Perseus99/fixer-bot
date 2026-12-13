@@ -562,6 +562,9 @@ TAGS = {"Unhurt": ("OK", "\u001b[1;32m"), "Lightly Wounded": ("LIGHT", "\u001b[1
         "Dead": ("DEAD", "\u001b[1;31m")}
 
 
+B_LIGHT, B_DARK = "\u001b[0;36m", "\u001b[1;34m"  # Discord's ANSI palette: cyan (light), bold blue (dark)
+
+
 def tracker_text(fight: dict, gm: bool = False) -> str:
     """HUD / threat board tracker in neon ANSI colors."""
     Y, R, C, M, G, W, X = ("\u001b[1;33m", "\u001b[1;31m", "\u001b[1;36m", "\u001b[1;35m",
@@ -570,20 +573,20 @@ def tracker_text(fight: dict, gm: bool = False) -> str:
     cur = cs[fight["turn"]] if 0 <= fight["turn"] < len(cs) else None
     w = max([len(c["name"]) for c in cs] + [6])
     rnd = f"ROUND {fight['round']:02d}" if fight["round"] else "STANDBY"
-    act = f" // ACTIVE: {Y}{cur['name'].upper()}{C}" if cur else " // GM: /init next"
-    lines = [f"{C}◢◤ COMBAT // {rnd}{act} ◢◤{X}" + (f" {M}[GM VIEW]{X}" if gm else "")]
+    act = f" // ACTIVE: {cur['name'].upper()}" if cur else " // GM: /init next"
+    lines = [f"{R}◢◤ COMBAT // {rnd}{act} ◢◤{X}" + (f" {M}[GM VIEW]{X}" if gm else "")]
     for c in cs:
         state, _ = combat.wound(c)
         tag, tcol = TAGS[state]
         is_cur = c is cur
         mark = f"{Y}▶{X}" if is_cur else " "
-        ncol = R if c["dead"] else (Y if is_cur else (M if c["npc"] else G))
+        ncol = B_DARK if is_cur else B_LIGHT  # names: light blue inactive, darker blue active
         row = f"{mark} {ncol}{c['init']:>2} {c['name'].upper():<{w}}{X}"
         if c["npc"] and not gm:
             row += f" {tcol}[{tag}]{X}"
         else:
             row += (f" {tcol}{hp_bar(c)}{X} {W}{c['hp']:>3}/{c['max_hp']:<3}{X}"
-                    f" {C}SP {c['sp_head']}|{c['sp_body']}{X}")
+                    f" {M}SP {c['sp_head']}|{c['sp_body']}{X}")
             if tag not in ("OK", "LIGHT"):
                 row += f" {tcol}[{tag}]{X}"
             if c["hp"] < 1 and not c["dead"]:
@@ -829,8 +832,11 @@ async def init_next(i: discord.Interaction):
     save_fights()
     if not c:
         return await i.response.send_message("No one left standing in the queue.", ephemeral=True)
-    who = f"<@{c['uid']}>" if c["uid"] else f"**{c['name']}**"
-    await i.response.send_message(f"▶️ Round {fight['round']}: {who}, you're up! ({c['name']})\n" + tracker_text(fight))
+    if c["uid"]:
+        who = f"<@{c['uid']}>"
+    else:
+        who = f"{i.user.mention} (GM) **{c['name']}**"  # NPC turn: ping the GM
+    await i.response.send_message(f"▶️ Round {fight['round']}: {who}, you're up!" + ("" if not c["uid"] else f" ({c['name']})") + "\n" + tracker_text(fight))
     if c["hp"] < 1 and not c["dead"]:
         e = discord.Embed(title=f"▓▒░ DEATH SAVE // {c['name']} ░▒▓", color=DARK_RED,
                           description=f"Mortally Wounded. Roll 1d10 + {c['penalty']}; must be under BODY {c['body']}. A 10 always fails.")
