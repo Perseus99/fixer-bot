@@ -1023,7 +1023,7 @@ async def init_end(i: discord.Interaction):
     fight = await need_fight(i)
     if not fight:
         return
-    final = tracker_text(fight, gm=True).replace(" \u001b[1;35m[GM VIEW]\u001b[0m", "")
+    final = tracker_text(fight)  # public view: NPC HP stays hidden
     if fight.get("msg_id"):
         try:
             await i.channel.get_partial_message(fight["msg_id"]).unpin()
