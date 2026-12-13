@@ -8,6 +8,7 @@ import discord
 from discord import app_commands
 from dotenv import load_dotenv
 
+import combat
 import dice
 import hustle as hustle_tbl
 import sheets
@@ -212,12 +213,19 @@ async def plain_dice(i: discord.Interaction, dice_expr: str, comment: str = ""):
 @bot.tree.command(name="attack", description="Attack + damage; rolls a Critical Injury on 2+ sixes")
 @app_commands.describe(target="Body or Head (Aimed Shot)", weapon="Weapon from your linked sheet",
                        attack="Attack dice, e.g. 1d10+14 (if no weapon)", damage="Damage dice, e.g. 3d6 (if no weapon)",
+                       at="Who you're shooting at (from the fight tracker)",
+                       dv="DV to beat; if given, hit/miss is decided automatically",
+                       half_armor="Melee / Martial Arts: ignore half the target's armor",
+                       autofire="Autofire: 3 for SMGs, 4 for Assault Rifles (needs dv)",
                        mod="Extra attack modifier, e.g. -8 for Aimed Shot", comment="Weapon/target (optional)",
                        player="GM only: attack with this player's sheet")
-@app_commands.choices(target=TARGETS)
+@app_commands.choices(target=TARGETS, autofire=[app_commands.Choice(name="SMG (x3 max)", value=3),
+                                                app_commands.Choice(name="Assault Rifle (x4 max)", value=4)])
 @app_commands.autocomplete(weapon=weapon_auto)
 async def attack(i: discord.Interaction, target: app_commands.Choice[str], weapon: str | None = None,
-                 attack: str | None = None, damage: str | None = None, mod: int = 0, comment: str = "",
+                 attack: str | None = None, damage: str | None = None, at: str | None = None,
+                 dv: int | None = None, half_armor: bool = False,
+                 autofire: app_commands.Choice[int] | None = None, mod: int = 0, comment: str = "",
                  player: discord.Member | None = None):
     ch = None
     if weapon:
@@ -228,25 +236,65 @@ async def attack(i: discord.Interaction, target: app_commands.Choice[str], weapo
         if not key:
             return await i.response.send_message(f"No weapon like `{weapon}` on {ch['name']}'s sheet.", ephemeral=True)
         wn, hit, dmg_expr = next(w for w in ch["weapons"] if w[0] == key)
+        if autofire and not attack and "autofire" in ch["skills"]:
+            attack = f"1d10+{ch['skills']['autofire'][1]}"  # Autofire uses REF + Autofire skill
         attack = attack or f"1d10+{hit}"
         damage = damage or dmg_expr
         comment = comment or wn
-    if not attack or not damage:
+    if autofire and dv is None:
+        return await i.response.send_message("Autofire needs a `dv` (from the Autofire range table).", ephemeral=True)
+    if not attack or (not damage and not autofire):
         return await i.response.send_message("Give a `weapon` from your sheet, or both `attack` and `damage`.", ephemeral=True)
+    fight, tgt = None, None
+    if at:
+        fight = FIGHTS.get(str(i.channel_id))
+        tgt = combat.find(fight, at) if fight else None
+        if not tgt:
+            return await i.response.send_message(f"No one called `{at}` in this channel's fight.", ephemeral=True)
     if mod:
         attack += f"{mod:+d}"
     a = dice.roll(attack)
-    dmg = dice.damage(damage)
-    if not a or not dmg:
-        return await i.response.send_message(BAD.format(attack if not a else damage), ephemeral=True)
-    e = base_embed(i, header("ATTACK", comment), roll_color(a) if a["explode"] else RED)
+    if not a:
+        return await i.response.send_message(BAD.format(attack), ephemeral=True)
+
+    # Damage
+    if autofire:
+        af = combat.autofire(a["total"], dv, autofire.value)
+        dmg_total = af["damage"] if af["hit"] else 0
+        dmg_text = (f"2d6 [{af['dice'][0]}, {af['dice'][1]}] × {af['mult']}" if af["hit"]
+                    else f"Missed DV{dv}")
+        is_crit = af["hit"] and af["crit"]
+    else:
+        dmg = dice.damage(damage)
+        if not dmg:
+            return await i.response.send_message(BAD.format(damage), ephemeral=True)
+        dmg_total, dmg_text, is_crit = dmg["total"], dmg["text"], dmg["crit"]
+    crit = dice.crit(target.value) if is_crit else None
+
+    title = f"{comment} → {tgt['name']}" if tgt and comment else (f"→ {tgt['name']}" if tgt else comment)
+    e = base_embed(i, header("AUTOFIRE" if autofire else "ATTACK", title), roll_color(a) if a["explode"] else RED)
     if ch:
         by_line(e, i, ch, player)
-    e.add_field(name="🎯 TO HIT", value=big(a["total"]) + f"`{a['text']}`" + explode_line(a), inline=True)
-    e.add_field(name=f"💥 DAMAGE ({target.name})", value=big(dmg["total"]) + f"`{dmg['text']}`", inline=True)
-    if dmg["crit"]:
-        e.add_field(name="\u200b", value=crit_table(dice.crit(target.value), target.name), inline=False)
-    await send(i, e, ch)
+    hit_line = f"`{a['text']}`" + explode_line(a) + (f"\nvs **DV{dv}**" if dv is not None else "")
+    e.add_field(name="🎯 TO HIT", value=big(a["total"]) + hit_line, inline=True)
+    e.add_field(name=f"💥 DAMAGE ({target.name})", value=big(dmg_total) + f"`{dmg_text}`", inline=True)
+    if crit:
+        e.add_field(name="​", value=crit_table(crit, target.name), inline=False)
+
+    if not tgt:
+        return await send(i, e, ch)
+    payload = {"target": tgt["name"], "dmg": dmg_total, "loc": target.value, "half": half_armor, "crit": crit}
+    if dv is not None:
+        hit_ok = a["total"] > dv and (not autofire or dmg_total > 0)  # ties go to the defender
+        if hit_ok:
+            result = await apply_attack(i.channel, str(i.channel_id), payload)
+            e.add_field(name="✅ HIT", value=result, inline=False)
+        else:
+            e.add_field(name="❌ MISS", value=f"Didn't beat DV{dv}.", inline=False)
+        return await send(i, e, ch)
+    view = HitView(str(i.channel_id), payload)
+    e.add_field(name="⏳ GM", value="Hit or miss?", inline=False)
+    await send(i, e, ch, view=view)
 
 
 # ---------- portraits ----------
@@ -262,14 +310,17 @@ def portrait_path(sheet_id: str):
     return None
 
 
-async def send(i: discord.Interaction, e: discord.Embed, ch=None, ephemeral: bool = False):
+async def send(i: discord.Interaction, e: discord.Embed, ch=None, ephemeral: bool = False, view=None):
     """Send an embed, adding the character's portrait as a thumbnail if there is one."""
+    kw = {"embed": e, "ephemeral": ephemeral}
+    if view is not None:
+        kw["view"] = view
     path = portrait_path(ch["id"]) if ch else None
     if path:
         fname = "portrait" + os.path.splitext(path)[1]
         e.set_thumbnail(url=f"attachment://{fname}")
-        return await i.response.send_message(embed=e, file=discord.File(path, filename=fname), ephemeral=ephemeral)
-    await i.response.send_message(embed=e, ephemeral=ephemeral)
+        kw["file"] = discord.File(path, filename=fname)
+    await i.response.send_message(**kw)
 
 
 @bot.tree.command(name="portrait", description="Set your character's picture (leave empty to remove it)")
@@ -488,6 +539,468 @@ def _ub(text: str) -> str:
     return re.sub(r"\*\*(.+?)\*\*", r"__**\1**__", text)
 
 
+# ---------- combat tracker ----------
+FIGHTS = combat.load_all()
+
+
+def save_fights():
+    combat.save_all(FIGHTS)
+
+
+def fight_of(i: discord.Interaction):
+    return FIGHTS.get(str(i.channel_id))
+
+
+def tracker_embed(fight: dict, gm: bool = False) -> discord.Embed:
+    cs = fight["combatants"]
+    w = max([len(c["name"]) for c in cs] + [6])
+    lines = []
+    for n, c in enumerate(cs):
+        cur = n == fight["turn"]
+        state, eff = combat.wound(c)
+        arrow = "\u001b[1;33m▶" if cur else " "
+        name = f"{c['name']:<{w}}"
+        color = "\u001b[1;30m" if c["dead"] else ("\u001b[1;31m" if c["hp"] < 1 else ("\u001b[1;33m" if cur else "\u001b[0m"))
+        if c["npc"] and not gm:
+            stats = state
+        else:
+            stats = f"HP {c['hp']:>3}/{c['max_hp']:<3} SP {c['sp_head']:>2}/{c['sp_body']:<2} {state}"
+            if c["hp"] < 1 and not c["dead"]:
+                stats += f" (DS pen +{c['penalty']})"
+        lines.append(f"{arrow} {color}{c['init']:>2} {name}\u001b[0m {stats}")
+        for cr in c["crits"]:
+            lines.append(f"      \u001b[31m↳ {cr}\u001b[0m")
+    body = "```ansi\n" + ("\n".join(lines) or "No one yet. Players: /init join") + "\n```"
+    e = discord.Embed(title=f"▓▒░ COMBAT // ROUND {max(fight['round'], 0)} ░▒▓" + (" (GM VIEW)" if gm else ""),
+                      color=RED, description=body)
+    if fight["log"]:
+        e.add_field(name="Last", value="\n".join(fight["log"][-3:])[:1024], inline=False)
+    e.set_footer(text=f"{FOOTER} // SP shown as head/body" + ("" if gm else " // NPC stats hidden"))
+    return e
+
+
+async def refresh(channel, key: str):
+    """Update the tracker message in place (or post a new one)."""
+    fight = FIGHTS.get(key)
+    if not fight or channel is None:
+        return
+    e = tracker_embed(fight)
+    if fight.get("msg_id"):
+        try:
+            await channel.get_partial_message(fight["msg_id"]).edit(embed=e)
+            return
+        except discord.HTTPException:
+            pass
+    try:
+        msg = await channel.send(embed=e)
+        fight["msg_id"] = msg.id
+        save_fights()
+    except discord.HTTPException:
+        pass
+
+
+def log(fight: dict, text: str):
+    fight["log"] = (fight["log"] + [text])[-10:]
+
+
+async def apply_attack(channel, key: str, p: dict) -> str:
+    fight = FIGHTS.get(key)
+    c = combat.find(fight, p["target"]) if fight else None
+    if not c:
+        return "Target is no longer in the fight."
+    combat.snapshot(fight)
+    r = combat.apply_hit(c, p["dmg"], p["loc"], p["half"], p["crit"])
+    state, eff = combat.wound(c)
+    parts = [f"**{c['name']}** takes {r['through']} (SP {r['sp_used']})" + (", armor ablated" if r["ablated"] else "")]
+    if r["crit"]:
+        parts.append(f"☠️ **{r['crit']['name']}** +5" + (" (Mortally Wounded: automatic crit)" if r["forced_crit"] else ""))
+    parts.append(f"→ **{state}**" + (f" ({eff})" if eff else ""))
+    text = "\n".join(parts)
+    log(fight, text.replace("\n", " "))
+    save_fights()
+    await refresh(channel, key)
+    return text
+
+
+class HitView(discord.ui.View):
+    """GM decides hit or miss for a targeted attack."""
+
+    def __init__(self, key: str, payload: dict):
+        super().__init__(timeout=None)
+        self.key, self.payload = key, payload
+
+    async def _guard(self, i: discord.Interaction) -> bool:
+        if not is_gm(i):
+            await i.response.send_message(f"Only the GM ({GM_ROLE}) decides hits.", ephemeral=True)
+            return False
+        return True
+
+    async def _finish(self, i: discord.Interaction, name: str, value: str):
+        e = i.message.embeds[0]
+        e.remove_field(len(e.fields) - 1)
+        e.add_field(name=name, value=value, inline=False)
+        for b in self.children:
+            b.disabled = True
+        await i.response.edit_message(embed=e, view=self, attachments=i.message.attachments)
+
+    @discord.ui.button(label="Hit", emoji="✅", style=discord.ButtonStyle.success)
+    async def hit(self, i: discord.Interaction, _):
+        if await self._guard(i):
+            result = await apply_attack(i.channel, self.key, self.payload)
+            await self._finish(i, "✅ HIT", result)
+
+    @discord.ui.button(label="Miss", emoji="❌", style=discord.ButtonStyle.secondary)
+    async def miss(self, i: discord.Interaction, _):
+        if await self._guard(i):
+            await self._finish(i, "❌ MISS", "No damage.")
+
+
+class DeathSaveView(discord.ui.View):
+    def __init__(self, key: str, name: str):
+        super().__init__(timeout=None)
+        self.key, self.name = key, name
+
+    @discord.ui.button(label="Roll Death Save", emoji="💀", style=discord.ButtonStyle.danger)
+    async def roll(self, i: discord.Interaction, button):
+        fight = FIGHTS.get(self.key)
+        c = combat.find(fight, self.name) if fight else None
+        if not c:
+            return await i.response.send_message("They're not in the fight anymore.", ephemeral=True)
+        if not (is_gm(i) or c["uid"] == i.user.id):
+            return await i.response.send_message("Only that player or the GM can roll this.", ephemeral=True)
+        combat.snapshot(fight)
+        r = combat.death_save(c)
+        save_fights()
+        if r["ok"]:
+            txt = f"1d10 [{r['roll']}] + {r['penalty']} = **{r['total']}** vs BODY {r['body']}\n✅ **{c['name']} hangs on.** Penalty is now +{c['penalty']}."
+        else:
+            why = "a natural 10" if r["roll"] == 10 else f"not under BODY {r['body']}"
+            txt = f"1d10 [{r['roll']}] + {r['penalty']} = **{r['total']}** ({why})\n☠️ **{c['name']} is DEAD.**"
+        log(fight, f"Death Save: {c['name']} {'lives' if r['ok'] else 'DIES'}")
+        button.disabled = True
+        e = discord.Embed(title=f"▓▒░ DEATH SAVE // {c['name']} ░▒▓", description=txt,
+                          color=CYAN if r["ok"] else DARK_RED)
+        e.set_footer(text=f"{FOOTER} // Core p.188")
+        await i.response.edit_message(embed=e, view=self)
+        await refresh(i.channel, self.key)
+
+
+async def name_auto(i: discord.Interaction, current: str):
+    fight = fight_of(i)
+    if not fight:
+        return []
+    return [app_commands.Choice(name=c["name"], value=c["name"])
+            for c in fight["combatants"] if current.lower() in c["name"].lower()][:25]
+
+
+init = app_commands.Group(name="init", description="Initiative & combat tracker")
+
+
+async def gm_only(i: discord.Interaction) -> bool:
+    if is_gm(i):
+        return True
+    await i.response.send_message(f"Only the GM ({GM_ROLE}) can do that.", ephemeral=True)
+    return False
+
+
+async def need_fight(i: discord.Interaction):
+    fight = fight_of(i)
+    if not fight:
+        await i.response.send_message("No fight in this channel. GM: `/init start`.", ephemeral=True)
+    return fight
+
+
+@init.command(name="start", description="GM: start a fight in this channel")
+async def init_start(i: discord.Interaction):
+    if not await gm_only(i):
+        return
+    if fight_of(i):
+        return await i.response.send_message("A fight is already running here. `/init end` first.", ephemeral=True)
+    FIGHTS[str(i.channel_id)] = combat.new_fight()
+    save_fights()
+    await i.response.send_message("⚔️ **Fight started!** Players: `/init join`. GM: `/init add` for NPCs, then `/init next`.")
+    await refresh(i.channel, str(i.channel_id))
+
+
+@init.command(name="join", description="Roll Initiative (REF + 1d10) and join the fight")
+@app_commands.describe(ref="REF (auto from linked sheet)", hp="Max HP (auto)", sp_head="Head SP (auto)",
+                       sp_body="Body SP (auto)", body="BODY for Death Saves (auto)", name="Name (auto)")
+async def init_join(i: discord.Interaction, ref: int | None = None, hp: int | None = None,
+                    sp_head: int | None = None, sp_body: int | None = None, body: int | None = None,
+                    name: str | None = None):
+    fight = await need_fight(i)
+    if not fight:
+        return
+    if any(c["uid"] == i.user.id for c in fight["combatants"]):
+        return await i.response.send_message("You're already in this fight.", ephemeral=True)
+    await i.response.defer(ephemeral=True)
+    cs, penalty, cur_hp = {}, 0, None
+    sid = sheets.get_link(i.user.id) if SHEETS_ON else None
+    if sid:
+        try:
+            ch = await sheets.read(sid)
+            cs = ch["combat"]
+            name = name or ch["name"]
+            penalty = cs.get("penalty") or 0
+        except Exception:
+            pass
+    ref = ref if ref is not None else cs.get("init")
+    hp = hp if hp is not None else cs.get("max_hp")
+    sp_head = sp_head if sp_head is not None else cs.get("sp_head")
+    sp_body = sp_body if sp_body is not None else cs.get("sp_body")
+    body = body if body is not None else cs.get("body")
+    missing = [k for k, v in (("ref", ref), ("hp", hp), ("sp_head", sp_head), ("sp_body", sp_body), ("body", body)) if v is None]
+    if missing:
+        return await i.followup.send("Missing: " + ", ".join(f"`{m}`" for m in missing) +
+                                     ". Add them to the command (or link your sheet with `/link`).", ephemeral=True)
+    c = combat.make(combat.unique_name(fight, name or i.user.display_name), ref, hp, sp_head, sp_body, body,
+                    uid=i.user.id, base_penalty=penalty)
+    if sid and cs.get("hp") is not None and cs["hp"] != hp:
+        c["hp"] = cs["hp"]  # start at current HP from the sheet
+    combat.snapshot(fight)
+    combat.add(fight, c)
+    log(fight, f"{c['name']} joined: {ref} + 1d10 [{c['roll']}] = {c['init']}")
+    save_fights()
+    await i.followup.send(f"🎲 Initiative: {ref} + 1d10 [{c['roll']}] = **{c['init']}**", ephemeral=True)
+    await i.channel.send(f"⚡ **{c['name']}** joins the fight (Initiative **{c['init']}**).")
+    await refresh(i.channel, str(i.channel_id))
+
+
+@init.command(name="add", description="GM: add NPCs (rolls their Initiative)")
+@app_commands.describe(name="e.g. Bozo", ref="REF", hp="Max HP", sp_head="Head SP", sp_body="Body SP",
+                       body="BODY (Death Saves)", count="How many (numbered automatically)")
+async def init_add(i: discord.Interaction, name: str, ref: int, hp: int, sp_head: int = 0, sp_body: int = 0,
+                   body: int = 4, count: app_commands.Range[int, 1, 20] = 1):
+    if not await gm_only(i):
+        return
+    fight = await need_fight(i)
+    if not fight:
+        return
+    combat.snapshot(fight)
+    added = []
+    for n in range(count):
+        nm = combat.unique_name(fight, f"{name} {n + 1}" if count > 1 else name)
+        c = combat.make(nm, ref, hp, sp_head, sp_body, body, npc=True)
+        combat.add(fight, c)
+        added.append(f"{nm} ({c['init']})")
+    log(fight, "Added " + ", ".join(added))
+    save_fights()
+    await i.response.send_message("Added: " + ", ".join(added), ephemeral=True)
+    await refresh(i.channel, str(i.channel_id))
+
+
+@init.command(name="next", description="GM: next turn")
+async def init_next(i: discord.Interaction):
+    if not await gm_only(i):
+        return
+    fight = await need_fight(i)
+    if not fight:
+        return
+    combat.snapshot(fight)
+    c = combat.next_turn(fight)
+    save_fights()
+    if not c:
+        return await i.response.send_message("No one left standing in the queue.", ephemeral=True)
+    who = f"<@{c['uid']}>" if c["uid"] else f"**{c['name']}**"
+    await i.response.send_message(f"▶️ Round {fight['round']}: {who}, you're up! ({c['name']})")
+    if c["hp"] < 1 and not c["dead"]:
+        e = discord.Embed(title=f"▓▒░ DEATH SAVE // {c['name']} ░▒▓", color=DARK_RED,
+                          description=f"Mortally Wounded. Roll 1d10 + {c['penalty']}; must be under BODY {c['body']}. A 10 always fails.")
+        await i.channel.send(embed=e, view=DeathSaveView(str(i.channel_id), c["name"]))
+    await refresh(i.channel, str(i.channel_id))
+
+
+@init.command(name="hit", description="GM: apply damage by hand")
+@app_commands.describe(name="Target", damage="Damage rolled", location="Body or Head",
+                       half_armor="Melee / Martial Arts (ignore half armor)", bypass_armor="Poison, fire, etc.")
+@app_commands.choices(location=TARGETS)
+@app_commands.autocomplete(name=name_auto)
+async def init_hit(i: discord.Interaction, name: str, damage: int, location: app_commands.Choice[str] | None = None,
+                   half_armor: bool = False, bypass_armor: bool = False):
+    if not await gm_only(i):
+        return
+    fight = await need_fight(i)
+    if not fight:
+        return
+    c = combat.find(fight, name)
+    if not c:
+        return await i.response.send_message(f"No `{name}` in the fight.", ephemeral=True)
+    if bypass_armor:
+        combat.snapshot(fight)
+        c["hp"] -= damage
+        state, _ = combat.wound(c)
+        text = f"**{c['name']}** takes {damage} (ignores armor) → **{state}**"
+        log(fight, text)
+        save_fights()
+        await refresh(i.channel, str(i.channel_id))
+        return await i.response.send_message(text, ephemeral=True)
+    text = await apply_attack(i.channel, str(i.channel_id),
+                              {"target": c["name"], "dmg": damage, "loc": location.value if location else "body",
+                               "half": half_armor, "crit": None})
+    await i.response.send_message(text, ephemeral=True)
+
+
+@init.command(name="heal", description="GM: heal HP")
+@app_commands.autocomplete(name=name_auto)
+async def init_heal(i: discord.Interaction, name: str, amount: int):
+    if not await gm_only(i):
+        return
+    fight = await need_fight(i)
+    if not fight:
+        return
+    c = combat.find(fight, name)
+    if not c:
+        return await i.response.send_message(f"No `{name}` in the fight.", ephemeral=True)
+    combat.snapshot(fight)
+    combat.heal(c, amount)
+    log(fight, f"{c['name']} healed {amount}")
+    save_fights()
+    await i.response.send_message(f"💉 {c['name']} healed {amount}.", ephemeral=True)
+    await refresh(i.channel, str(i.channel_id))
+
+
+@init.command(name="set", description="GM: fix stats by hand")
+@app_commands.describe(name="Who", hp="Current HP", max_hp="Max HP", sp_head="Head SP", sp_body="Body SP",
+                       penalty="Death Save penalty", init_value="Initiative total (re-sorts)", dead="Mark dead/alive")
+@app_commands.autocomplete(name=name_auto)
+async def init_set(i: discord.Interaction, name: str, hp: int | None = None, max_hp: int | None = None,
+                   sp_head: int | None = None, sp_body: int | None = None, penalty: int | None = None,
+                   init_value: int | None = None, dead: bool | None = None):
+    if not await gm_only(i):
+        return
+    fight = await need_fight(i)
+    if not fight:
+        return
+    c = combat.find(fight, name)
+    if not c:
+        return await i.response.send_message(f"No `{name}` in the fight.", ephemeral=True)
+    combat.snapshot(fight)
+    for k, v in (("hp", hp), ("max_hp", max_hp), ("sp_head", sp_head), ("sp_body", sp_body),
+                 ("penalty", penalty), ("dead", dead)):
+        if v is not None:
+            c[k] = v
+    if init_value is not None:
+        cur = fight["combatants"][fight["turn"]] if fight["turn"] >= 0 else None
+        c["init"], c["tb"] = init_value, []
+        combat.resort(fight)
+        if cur:
+            fight["turn"] = fight["combatants"].index(cur)
+    log(fight, f"GM edited {c['name']}")
+    save_fights()
+    await i.response.send_message(f"✏️ {c['name']} updated.", ephemeral=True)
+    await refresh(i.channel, str(i.channel_id))
+
+
+@init.command(name="crit", description="GM: add or clear a Critical Injury on someone")
+@app_commands.describe(name="Who", injury="Injury name (leave empty + clear=True to remove all)",
+                       roll="Roll it on the table instead", location="For rolling", clear="Remove all their crits")
+@app_commands.choices(location=TARGETS)
+@app_commands.autocomplete(name=name_auto)
+async def init_crit(i: discord.Interaction, name: str, injury: str | None = None, roll: bool = False,
+                    location: app_commands.Choice[str] | None = None, clear: bool = False):
+    if not await gm_only(i):
+        return
+    fight = await need_fight(i)
+    if not fight:
+        return
+    c = combat.find(fight, name)
+    if not c:
+        return await i.response.send_message(f"No `{name}` in the fight.", ephemeral=True)
+    combat.snapshot(fight)
+    if clear:
+        c["crits"] = []
+        msg = f"Cleared {c['name']}'s Critical Injuries."
+    elif roll:
+        cr = dice.crit(location.value if location else "body")
+        combat.add_crit(c, cr)
+        c["hp"] -= 5
+        msg = f"☠️ {c['name']}: **{cr['name']}** (+5 Bonus Damage). {cr['effect']}"
+    elif injury:
+        c["crits"].append(injury)
+        msg = f"Added {injury} to {c['name']}."
+    else:
+        return await i.response.send_message("Give `injury`, `roll:True` or `clear:True`.", ephemeral=True)
+    log(fight, msg[:200])
+    save_fights()
+    await i.response.send_message(msg, ephemeral=True)
+    await refresh(i.channel, str(i.channel_id))
+
+
+@init.command(name="undo", description="GM: undo the last change")
+async def init_undo(i: discord.Interaction):
+    if not await gm_only(i):
+        return
+    fight = await need_fight(i)
+    if not fight:
+        return
+    ok = combat.undo(fight)
+    save_fights()
+    await i.response.send_message("↩️ Undone." if ok else "Nothing to undo.", ephemeral=True)
+    await refresh(i.channel, str(i.channel_id))
+
+
+@init.command(name="remove", description="GM: remove someone from the fight")
+@app_commands.autocomplete(name=name_auto)
+async def init_remove(i: discord.Interaction, name: str):
+    if not await gm_only(i):
+        return
+    fight = await need_fight(i)
+    if not fight:
+        return
+    c = combat.find(fight, name)
+    if not c:
+        return await i.response.send_message(f"No `{name}` in the fight.", ephemeral=True)
+    combat.snapshot(fight)
+    combat.remove(fight, c)
+    log(fight, f"{c['name']} left the fight")
+    save_fights()
+    await i.response.send_message(f"Removed {c['name']}.", ephemeral=True)
+    await refresh(i.channel, str(i.channel_id))
+
+
+@init.command(name="gm", description="GM: see everyone's real stats (only you see it)")
+async def init_gm(i: discord.Interaction):
+    if not await gm_only(i):
+        return
+    fight = await need_fight(i)
+    if fight:
+        await i.response.send_message(embed=tracker_embed(fight, gm=True), ephemeral=True)
+
+
+@init.command(name="show", description="Re-post the tracker at the bottom of the chat")
+async def init_show(i: discord.Interaction):
+    fight = await need_fight(i)
+    if not fight:
+        return
+    fight["msg_id"] = None
+    await i.response.send_message("📋 Tracker:", ephemeral=True)
+    await refresh(i.channel, str(i.channel_id))
+
+
+@init.command(name="end", description="GM: end the fight")
+async def init_end(i: discord.Interaction):
+    if not await gm_only(i):
+        return
+    fight = await need_fight(i)
+    if not fight:
+        return
+    e = tracker_embed(fight, gm=True)
+    e.title = f"▓▒░ FIGHT OVER // {fight['round']} ROUNDS ░▒▓"
+    del FIGHTS[str(i.channel_id)]
+    save_fights()
+    await i.response.send_message(embed=e)
+
+
+bot.tree.add_command(init)
+
+
+async def at_auto(i: discord.Interaction, current: str):
+    return await name_auto(i, current)
+
+
+attack.autocomplete("at")(at_auto)
+
+
 @bot.tree.command(name="help", description="How to use Fixer Bot")
 async def help_cmd(i: discord.Interaction):
     e = discord.Embed(title="▓▒░ FIXER BOT // HOW TO ROLL ░▒▓", color=CYAN,
@@ -516,6 +1029,13 @@ async def help_cmd(i: discord.Interaction):
     e.add_field(name="💰 /hustle", value=(
         "A week of side work (needs 7 free days). Uses your Role + Rank from your sheet, "
         "or pick them. Add the eddies to your Ledger."), inline=False)
+    e.add_field(name="⚔️ Combat: /init", value=(
+        "• `/init join`: roll Initiative (REF + 1d10). Linked sheets fill in HP/SP/BODY; "
+        "otherwise add `ref hp sp_head sp_body body`.\n"
+        "• `/attack ... at:<name>`: target someone. The GM presses Hit/Miss and damage is applied for you.\n"
+        "  `half_armor` for melee/Martial Arts, `autofire` + `dv` for SMGs/rifles.\n"
+        "• Mortally Wounded? A **Death Save** button appears on your turn.\n"
+        "• GM: `start add next hit heal set crit undo remove gm show end`"), inline=False)
     e.add_field(name="☠️ /crit", value="Rolls a Critical Injury. Pick **Body** or **Head**.", inline=False)
     e.add_field(name="📻 /weather", value="Night City forecast. **season** is optional (random if empty).", inline=False)
     e.set_footer(text="Not sure what to roll? Ask your GM. // " + FOOTER)

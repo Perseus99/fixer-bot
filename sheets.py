@@ -64,6 +64,10 @@ RANGES = [
     "'Role Abilities'!C59:K59",  # 3: 3rd Role (C) ... Rank (K)
     "Skills!B3:P62",            # 4: skills, two blocks (B..H and J..P)
     "Stats!D27:F34",            # 5: weapons: name, To Hit, Damage
+    "Stats!F15:F17",            # 6: current HP (F15), "out of N" max HP (F17)
+    "Stats!K15",                # 7: Initiative bonus (REF + mods)
+    "Stats!O16:O18",            # 8: head SP (O16), body SP (O18)
+    "Stats!K21:L21",            # 9: Death Save (BODY), base penalty
 ]
 
 
@@ -110,7 +114,19 @@ def _read(sheet_id: str) -> dict:
         wn, hit, dmg = (row + ["", "", ""])[:3]
         if wn and str(wn) != "None":
             weapons.append((str(wn), _num(hit) or 0, str(dmg)))
-    return {"id": sheet_id, "name": name, "roles": roles, "skills": skills, "weapons": weapons}
+    m = re.search(r"(\d+)", str(_cell(vr[6], 2, 0)))
+    max_hp = int(m.group(1)) if m else None
+    cur_hp = _num(_cell(vr[6], 0, 0))
+    combat = {
+        "init": _num(_cell(vr[7], 0, 0)),
+        "max_hp": max_hp,
+        "hp": cur_hp if cur_hp is not None else max_hp,
+        "sp_head": _num(_cell(vr[8], 0, 0)) or 0,
+        "sp_body": _num(_cell(vr[8], 2, 0)) or 0,
+        "body": _num(_cell(vr[9], 0, 0)),
+        "penalty": _num(str(_cell(vr[9], 0, 1)).replace("+", "")) or 0,
+    }
+    return {"id": sheet_id, "name": name, "roles": roles, "skills": skills, "weapons": weapons, "combat": combat}
 
 
 async def read(sheet_id: str) -> dict:
