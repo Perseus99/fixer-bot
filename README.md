@@ -60,4 +60,3 @@ Fixer Bot is unofficial content provided under the
 [Homebrew Content Policy of R. Talsorian Games](https://rtalsoriangames.com/homebrew-content-policy/)
 and is not approved or endorsed by RTG. This content references materials that are the property of
 R. Talsorian Games and its licensees.
-<!-- TODO before going public: copy the exact disclaimer wording from the policy page above. -->
