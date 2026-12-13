@@ -551,50 +551,62 @@ def fight_of(i: discord.Interaction):
     return FIGHTS.get(str(i.channel_id))
 
 
-def tracker_embed(fight: dict, gm: bool = False) -> discord.Embed:
+def tracker_text(fight: dict, gm: bool = False) -> str:
+    """Avrae-style pinned summary, in neon ANSI colors."""
+    Y, R, C, M, G, D, X = "\u001b[1;33m", "\u001b[1;31m", "\u001b[1;36m", "\u001b[1;35m", "\u001b[1;32m", "\u001b[1;30m", "\u001b[0m"
     cs = fight["combatants"]
+    cur = cs[fight["turn"]] if 0 <= fight["turn"] < len(cs) else None
     w = max([len(c["name"]) for c in cs] + [6])
-    lines = []
-    for n, c in enumerate(cs):
-        cur = n == fight["turn"]
-        state, eff = combat.wound(c)
-        arrow = "\u001b[1;33m▶" if cur else " "
-        name = f"{c['name']:<{w}}"
-        color = "\u001b[1;30m" if c["dead"] else ("\u001b[1;31m" if c["hp"] < 1 else ("\u001b[1;33m" if cur else "\u001b[0m"))
+    head = (f"{C}Current initiative: {Y}{cur['init']} {cur['name']}{C} (round {fight['round']}){X}" if cur
+            else f"{C}Initiative: waiting to start (/init next){X}")
+    lines = [head + ("  [GM VIEW]" if gm else ""), f"{M}" + "=" * (w + 34) + X]
+    for c in cs:
+        state, _ = combat.wound(c)
+        mark = f"{Y}#" if c is cur else " "
+        col = D if c["dead"] else (R if c["hp"] < 1 else (Y if c is cur else (M if c["npc"] else G)))
         if c["npc"] and not gm:
-            stats = state
+            info = f"<{state}>"
         else:
-            stats = f"HP {c['hp']:>3}/{c['max_hp']:<3} SP {c['sp_head']:>2}/{c['sp_body']:<2} {state}"
+            info = f"<{c['hp']}/{c['max_hp']} HP> (SP {c['sp_head']}/{c['sp_body']})"
+            if state not in ("Unhurt",):
+                info += f" {state}"
             if c["hp"] < 1 and not c["dead"]:
-                stats += f" (DS pen +{c['penalty']})"
-        lines.append(f"{arrow} {color}{c['init']:>2} {name}\u001b[0m {stats}")
+                info += f" DS+{c['penalty']}"
+        lines.append(f"{mark}{col}{c['init']:>3}: {c['name']:<{w}}{X} {info}")
         for cr in c["crits"]:
-            lines.append(f"      \u001b[31m↳ {cr}\u001b[0m")
-    body = "```ansi\n" + ("\n".join(lines) or "No one yet. Players: /init join") + "\n```"
-    e = discord.Embed(title=f"▓▒░ COMBAT // ROUND {max(fight['round'], 0)} ░▒▓" + (" (GM VIEW)" if gm else ""),
-                      color=RED, description=body)
+            lines.append(f"{R}{'':>6}- {cr}{X}")
     if fight["log"]:
-        e.add_field(name="Last", value="\n".join(fight["log"][-3:])[:1024], inline=False)
-    e.set_footer(text=f"{FOOTER} // SP shown as head/body" + ("" if gm else " // NPC stats hidden"))
-    return e
+        lines.append(f"{M}" + "-" * (w + 34) + X)
+        lines += [f"{D}{t[:90]}{X}" for t in fight["log"][-2:]]
+    if not cs:
+        lines.append("No one yet. Players: /init join")
+    text = "```ansi\n" + "\n".join(lines) + "\n```"
+    while len(text) > 1900 and len(lines) > 3:
+        lines.pop(-1)
+        text = "```ansi\n" + "\n".join(lines) + "\n```"
+    return text
 
 
 async def refresh(channel, key: str):
-    """Update the tracker message in place (or post a new one)."""
+    """Update the pinned tracker in place (or post + pin a new one)."""
     fight = FIGHTS.get(key)
     if not fight or channel is None:
         return
-    e = tracker_embed(fight)
+    text = tracker_text(fight)
     if fight.get("msg_id"):
         try:
-            await channel.get_partial_message(fight["msg_id"]).edit(embed=e)
+            await channel.get_partial_message(fight["msg_id"]).edit(content=text, embed=None)
             return
         except discord.HTTPException:
             pass
     try:
-        msg = await channel.send(embed=e)
+        msg = await channel.send(text)
         fight["msg_id"] = msg.id
         save_fights()
+        try:
+            await msg.pin()
+        except discord.HTTPException:
+            pass  # bot lacks Pin Messages permission; tracker still works
     except discord.HTTPException:
         pass
 
@@ -964,7 +976,7 @@ async def init_gm(i: discord.Interaction):
         return
     fight = await need_fight(i)
     if fight:
-        await i.response.send_message(embed=tracker_embed(fight, gm=True), ephemeral=True)
+        await i.response.send_message(tracker_text(fight, gm=True), ephemeral=True)
 
 
 @init.command(name="show", description="Re-post the tracker at the bottom of the chat")
@@ -972,8 +984,13 @@ async def init_show(i: discord.Interaction):
     fight = await need_fight(i)
     if not fight:
         return
+    if fight.get("msg_id"):
+        try:
+            await i.channel.get_partial_message(fight["msg_id"]).unpin()
+        except discord.HTTPException:
+            pass
     fight["msg_id"] = None
-    await i.response.send_message("📋 Tracker:", ephemeral=True)
+    await i.response.send_message("📋 Tracker re-posted.", ephemeral=True)
     await refresh(i.channel, str(i.channel_id))
 
 
@@ -984,11 +1001,15 @@ async def init_end(i: discord.Interaction):
     fight = await need_fight(i)
     if not fight:
         return
-    e = tracker_embed(fight, gm=True)
-    e.title = f"▓▒░ FIGHT OVER // {fight['round']} ROUNDS ░▒▓"
+    final = tracker_text(fight, gm=True).replace("[GM VIEW]", "")
+    if fight.get("msg_id"):
+        try:
+            await i.channel.get_partial_message(fight["msg_id"]).unpin()
+        except discord.HTTPException:
+            pass
     del FIGHTS[str(i.channel_id)]
     save_fights()
-    await i.response.send_message(embed=e)
+    await i.response.send_message(f"🏁 **Fight over after {fight['round']} rounds.**\n" + final)
 
 
 bot.tree.add_command(init)
