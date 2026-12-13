@@ -551,37 +551,53 @@ def fight_of(i: discord.Interaction):
     return FIGHTS.get(str(i.channel_id))
 
 
+def hp_bar(c: dict, width: int = 10) -> str:
+    frac = max(0, min(1, c["hp"] / c["max_hp"])) if c["max_hp"] else 0
+    n = round(frac * width)
+    return "▰" * n + "▱" * (width - n)
+
+
+TAGS = {"Unhurt": ("OK", "\u001b[1;32m"), "Lightly Wounded": ("LIGHT", "\u001b[1;32m"),
+        "Seriously Wounded": ("SERIOUS", "\u001b[1;33m"), "Mortally Wounded": ("MORTAL", "\u001b[1;31m"),
+        "Dead": ("DEAD", "\u001b[1;31m")}
+
+
 def tracker_text(fight: dict, gm: bool = False) -> str:
-    """Avrae-style pinned summary, in neon ANSI colors."""
-    Y, R, C, M, G, D, X = "\u001b[1;33m", "\u001b[1;31m", "\u001b[1;36m", "\u001b[1;35m", "\u001b[1;32m", "\u001b[1;30m", "\u001b[0m"
+    """HUD / threat board tracker in neon ANSI colors."""
+    Y, R, C, M, G, W, X = ("\u001b[1;33m", "\u001b[1;31m", "\u001b[1;36m", "\u001b[1;35m",
+                           "\u001b[1;32m", "\u001b[1;37m", "\u001b[0m")
     cs = fight["combatants"]
     cur = cs[fight["turn"]] if 0 <= fight["turn"] < len(cs) else None
     w = max([len(c["name"]) for c in cs] + [6])
-    head = (f"{C}Current initiative: {Y}{cur['init']} {cur['name']}{C} (round {fight['round']}){X}" if cur
-            else f"{C}Initiative: waiting to start (/init next){X}")
-    lines = [head + ("  [GM VIEW]" if gm else ""), f"{M}" + "=" * (w + 34) + X]
+    rnd = f"ROUND {fight['round']:02d}" if fight["round"] else "STANDBY"
+    act = f" // ACTIVE: {Y}{cur['name'].upper()}{C}" if cur else " // GM: /init next"
+    lines = [f"{C}◢◤ COMBAT // {rnd}{act} ◢◤{X}" + (f" {M}[GM VIEW]{X}" if gm else "")]
     for c in cs:
         state, _ = combat.wound(c)
-        mark = f"{Y}#" if c is cur else " "
-        col = D if c["dead"] else (R if c["hp"] < 1 else (Y if c is cur else (M if c["npc"] else G)))
+        tag, tcol = TAGS[state]
+        is_cur = c is cur
+        mark = f"{Y}▶{X}" if is_cur else " "
+        ncol = R if c["dead"] else (Y if is_cur else (M if c["npc"] else G))
+        row = f"{mark} {ncol}{c['init']:>2} {c['name'].upper():<{w}}{X}"
         if c["npc"] and not gm:
-            info = f"<{state}>"
+            row += f" {tcol}[{tag}]{X}"
         else:
-            info = f"<{c['hp']}/{c['max_hp']} HP> (SP {c['sp_head']}/{c['sp_body']})"
-            if state not in ("Unhurt",):
-                info += f" {state}"
+            row += (f" {tcol}{hp_bar(c)}{X} {W}{c['hp']:>3}/{c['max_hp']:<3}{X}"
+                    f" {C}SP {c['sp_head']}|{c['sp_body']}{X}")
+            if tag not in ("OK", "LIGHT"):
+                row += f" {tcol}[{tag}]{X}"
             if c["hp"] < 1 and not c["dead"]:
-                info += f" DS+{c['penalty']}"
-        lines.append(f"{mark}{col}{c['init']:>3}: {c['name']:<{w}}{X} {info}")
-        for cr in c["crits"]:
-            lines.append(f"{R}{'':>6}- {cr}{X}")
-    if fight["log"]:
-        lines.append(f"{M}" + "-" * (w + 34) + X)
-        lines += [f"{D}{t[:90]}{X}" for t in fight["log"][-2:]]
+                row += f" {R}DS+{c['penalty']}{X}"
+        if c["crits"]:
+            row += f" {R}☠ " + ", ".join(c["crits"]) + X
+        lines.append(row)
     if not cs:
-        lines.append("No one yet. Players: /init join")
+        lines.append(f"{W}No one yet. Players: /init join{X}")
+    if fight["log"]:
+        lines.append(f"{M}" + "─" * (w + 30) + X)
+        lines += [f"{W}› {t[:90]}{X}" for t in fight["log"][-2:]]
     text = "```ansi\n" + "\n".join(lines) + "\n```"
-    while len(text) > 1900 and len(lines) > 3:
+    while len(text) > 1800 and len(lines) > 2:
         lines.pop(-1)
         text = "```ansi\n" + "\n".join(lines) + "\n```"
     return text
@@ -814,7 +830,7 @@ async def init_next(i: discord.Interaction):
     if not c:
         return await i.response.send_message("No one left standing in the queue.", ephemeral=True)
     who = f"<@{c['uid']}>" if c["uid"] else f"**{c['name']}**"
-    await i.response.send_message(f"▶️ Round {fight['round']}: {who}, you're up! ({c['name']})")
+    await i.response.send_message(f"▶️ Round {fight['round']}: {who}, you're up! ({c['name']})\n" + tracker_text(fight))
     if c["hp"] < 1 and not c["dead"]:
         e = discord.Embed(title=f"▓▒░ DEATH SAVE // {c['name']} ░▒▓", color=DARK_RED,
                           description=f"Mortally Wounded. Roll 1d10 + {c['penalty']}; must be under BODY {c['body']}. A 10 always fails.")
@@ -1001,7 +1017,7 @@ async def init_end(i: discord.Interaction):
     fight = await need_fight(i)
     if not fight:
         return
-    final = tracker_text(fight, gm=True).replace("[GM VIEW]", "")
+    final = tracker_text(fight, gm=True).replace(" \u001b[1;35m[GM VIEW]\u001b[0m", "")
     if fight.get("msg_id"):
         try:
             await i.channel.get_partial_message(fight["msg_id"]).unpin()
