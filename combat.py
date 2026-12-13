@@ -48,7 +48,7 @@ def undo(fight: dict) -> bool:
 
 # ---------- combatants ----------
 def make(name, ref, hp, sp_head, sp_body, body, uid=None, npc=False, base_penalty=0, init_roll=None):
-    roll = init_roll if init_roll is not None else d(10)  # Initiative never explodes (house rule)
+    roll = init_roll if init_roll is not None else d(10)  # Initiative never explodes (table ruling: not a Skill Check)
     return {
         "name": name, "uid": uid, "npc": npc, "ref": ref, "roll": roll, "init": ref + roll, "tb": [],
         "hp": hp, "max_hp": hp, "sp_head": sp_head, "sp_body": sp_body, "body": body,

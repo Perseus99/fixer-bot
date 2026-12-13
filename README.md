@@ -1,3 +1,63 @@
 # Fixer Bot
 
-A Discord dice bot for the Cyberpunk RED tabletop RPG.
+A free Discord bot for running **Cyberpunk RED** tabletop games: exploding d10 checks, attacks with
+automatic Critical Injuries, a combat tracker with HP/SP and Death Saves, Night City weather
+broadcasts, Hustle, and optional character sheets read from Google Sheets.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `/check` | Skill check. `dice:1d10+12` or `skill:Handgun` from a linked sheet. Natural 10/1 explode (Core p.130). |
+| `/dice` | Plain dice, e.g. `2d6+3`. No special rules. |
+| `/attack` | To hit + damage. 2+ sixes roll a Critical Injury. Options: `weapon`, `at` (target), `dv`, `half_armor`, `autofire`. |
+| `/crit` | Roll on the Critical Injury table (Body / Head). |
+| `/weather` | Night City weather as a radio broadcast, with effects table. |
+| `/hustle` | A week of Hustle using Role + Rank. |
+| `/link`, `/sheet`, `/portrait` | Link a Google Sheet, check the link, add a character picture. |
+| `/init …` | Combat tracker: `start join add next hit heal set crit undo remove gm show end`. |
+| `/help` | Beginner-friendly guide (only the caller sees it). |
+
+GM-only commands work for anyone with the `GM_ROLE` Discord role (default `Storyteller`) or *Manage Server*.
+
+## Setup
+
+1. Create a bot at <https://discord.com/developers/applications> (Bot tab → Reset Token).
+   Invite it with the `bot` + `applications.commands` scopes and Send Messages, Embed Links,
+   Attach Files and (optional) Pin Messages.
+2. Python 3.10+:
+   ```
+   python -m venv venv
+   venv/bin/pip install -r requirements.txt
+   cp env.example .env      # then put your token in .env
+   venv/bin/python bot.py
+   ```
+3. Free 24/7 hosting walkthrough: [docs/ORACLE_SETUP.md](docs/ORACLE_SETUP.md)
+4. Optional Google Sheets linking: [docs/SHEETS_SETUP.md](docs/SHEETS_SETUP.md) and
+   [docs/SHEET_LAYOUT.md](docs/SHEET_LAYOUT.md)
+
+## Files
+
+| File | Purpose |
+|---|---|
+| `bot.py` | Discord commands and embeds |
+| `dice.py` | Dice parsing, exploding d10, crit tables, weather tables |
+| `combat.py` | Initiative, damage/armor, wound states, Death Saves, autofire (pure logic) |
+| `hustle.py` | Hustle tables |
+| `sheets.py` | Read-only Google Sheets access |
+
+Runtime files (`.env`, `google-key.json`, `links.json`, `fights.json`, `portraits/`) are git-ignored.
+
+## Contributing
+
+Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## License and legal
+
+Code: [MIT](LICENSE).
+
+Fixer Bot is unofficial content provided under the
+[Homebrew Content Policy of R. Talsorian Games](https://rtalsoriangames.com/homebrew-content-policy/)
+and is not approved or endorsed by RTG. This content references materials that are the property of
+R. Talsorian Games and its licensees.
+<!-- TODO before going public: copy the exact disclaimer wording from the policy page above. -->
