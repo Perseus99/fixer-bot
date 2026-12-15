@@ -562,7 +562,13 @@ TAGS = {"Unhurt": ("OK", "\u001b[1;32m"), "Lightly Wounded": ("LIGHT", "\u001b[1
         "Dead": ("DEAD", "\u001b[1;31m")}
 
 
-B_LIGHT, B_DARK = "\u001b[0;36m", "\u001b[1;34m"  # Discord's ANSI palette: cyan (light), bold blue (dark)
+# Side colors, all bold: PCs blue, Allies cyan, Enemies red (blue vs red).
+# Active turn = dark highlight bar (background 40) behind the name; Discord draws 45 as pink.
+SIDE_COL = {"pc": "34", "ally": "36", "enemy": "31"}
+
+
+def side(c: dict) -> str:
+    return "pc" if not c["npc"] else ("ally" if c.get("ally") else "enemy")
 
 
 def tracker_text(fight: dict, gm: bool = False) -> str:
@@ -580,13 +586,13 @@ def tracker_text(fight: dict, gm: bool = False) -> str:
         tag, tcol = TAGS[state]
         is_cur = c is cur
         mark = f"{Y}▶{X}" if is_cur else " "
-        ncol = B_DARK if is_cur else B_LIGHT  # names: light blue inactive, darker blue active
+        ncol = f"\u001b[1;{'40;' if is_cur else ''}{SIDE_COL[side(c)]}m"  # bold side color; dark bar if active
         row = f"{mark} {ncol}{c['init']:>2} {c['name'].upper():<{w}}{X}"
         if c["npc"] and not gm:
             row += f" {tcol}[{tag}]{X}"
         else:
             row += (f" {tcol}{hp_bar(c)}{X} {W}{c['hp']:>3}/{c['max_hp']:<3}{X}"
-                    f" {M}SP {c['sp_head']}|{c['sp_body']}{X}")
+                    f" {W}SP {c['sp_head']}|{c['sp_body']}{X}")
             if tag not in ("OK", "LIGHT"):
                 row += f" {tcol}[{tag}]{X}"
             if c["hp"] < 1 and not c["dead"]:
@@ -799,9 +805,13 @@ async def init_join(i: discord.Interaction, ref: int | None = None, hp: int | No
 
 @init.command(name="add", description="GM: add NPCs (rolls their Initiative)")
 @app_commands.describe(name="e.g. Bozo", ref="REF", hp="Max HP", sp_head="Head SP", sp_body="Body SP",
-                       body="BODY (Death Saves)", count="How many (numbered automatically)")
+                       body="BODY (Death Saves)", count="How many (numbered automatically)",
+                       side="Enemy (red) or Ally (green). HP stays hidden either way")
+@app_commands.choices(side=[app_commands.Choice(name="Enemy", value="enemy"),
+                            app_commands.Choice(name="Ally", value="ally")])
 async def init_add(i: discord.Interaction, name: str, ref: int, hp: int, sp_head: int = 0, sp_body: int = 0,
-                   body: int = 4, count: app_commands.Range[int, 1, 20] = 1):
+                   body: int = 4, count: app_commands.Range[int, 1, 20] = 1,
+                   side: str = "enemy"):
     if not await gm_only(i):
         return
     fight = await need_fight(i)
@@ -812,6 +822,7 @@ async def init_add(i: discord.Interaction, name: str, ref: int, hp: int, sp_head
     for n in range(count):
         nm = combat.unique_name(fight, f"{name} {n + 1}" if count > 1 else name)
         c = combat.make(nm, ref, hp, sp_head, sp_body, body, npc=True)
+        c["ally"] = side == "ally"
         combat.add(fight, c)
         added.append(f"{nm} ({c['init']})")
     log(fight, "Added " + ", ".join(added))
