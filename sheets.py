@@ -69,6 +69,9 @@ RANGES = [
     "Stats!O16:O18",            # 8: head SP (O16), body SP (O18)
     "Stats!K21:L21",            # 9: Death Save (BODY), base penalty
     "Stats!U4",                 # 10: REF now (for dodging: REF 8+ can dodge ranged attacks)
+    "'Role Abilities'!N6:O12",   # 11-13: point abilities (Tech/Medtech/Solo), name N, points O
+    "'Role Abilities'!N34:O40",
+    "'Role Abilities'!N62:O68",
 ]
 
 
@@ -128,7 +131,14 @@ def _read(sheet_id: str) -> dict:
         "body": _num(_cell(vr[9], 0, 0)),
         "penalty": _num(str(_cell(vr[9], 0, 1)).replace("+", "")) or 0,
     }
-    return {"id": sheet_id, "name": name, "roles": roles, "skills": skills, "weapons": weapons, "combat": combat}
+    points = {}
+    for rows in vr[11:14]:
+        for row in rows:
+            nm, pts = (list(row) + ["", ""])[:2]
+            if str(nm).strip() and _num(pts):
+                points[str(nm).strip().lower()] = points.get(str(nm).strip().lower(), 0) + _num(pts)
+    return {"id": sheet_id, "name": name, "roles": roles, "skills": skills, "weapons": weapons,
+            "combat": combat, "points": points}
 
 
 async def read(sheet_id: str) -> dict:

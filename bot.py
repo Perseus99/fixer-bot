@@ -143,10 +143,20 @@ async def cached(i: discord.Interaction):
 
 async def skill_auto(i: discord.Interaction, current: str):
     ch = await cached(i)
-    if not ch:
-        return []
-    names = [disp for _, (disp, base) in ch["skills"].items() if current.lower() in disp.lower()]
-    return [app_commands.Choice(name=f"{n} (+{ch['skills'][sheets.norm(n)][1]})", value=n) for n in names[:25]]
+    q = current.lower()
+    roles = {nm.strip().lower(): r for nm, r in ch["roles"]} if ch else {}
+    mine, others = [], []
+    for k, (label, role, _) in RA.items():  # their own Role Abilities first, with Rank; the rest at the end
+        if q in label.lower() or q in role.lower():
+            if role.lower() in roles:
+                mine.append(app_commands.Choice(name=f"⭐ {label} · {role} {roles[role.lower()]}"[:100], value=f"role:{k}"))
+            else:
+                others.append(app_commands.Choice(name=f"⭐ {label} ({role}, needs rank:)"[:100], value=f"role:{k}"))
+    skills = []
+    if ch:
+        names = [disp for _, (disp, base) in ch["skills"].items() if q in disp.lower()]
+        skills = [app_commands.Choice(name=f"{n} (+{ch['skills'][sheets.norm(n)][1]})", value=n) for n in names]
+    return (mine + skills + others)[:25]
 
 
 async def weapon_auto(i: discord.Interaction, current: str):
@@ -164,15 +174,251 @@ def by_line(e: discord.Embed, i: discord.Interaction, ch: dict, player):
     e.set_author(name=note, icon_url=(player or i.user).display_avatar.url)
 
 
+# ---------- Role Ability checks via /check (Core pp.143-162) ----------
+RA = {  # key: (label, Role, kind)
+    "interface": ("Interface", "Netrunner", "rank"),
+    "charismatic": ("Charismatic Impact", "Rockerboy", "rank"),
+    "rumors": ("Credibility: Rumors (GM, secret)", "Media", "rumors"),
+    "believability": ("Credibility: Believability", "Media", "believe"),
+    "backup": ("Backup (call for help)", "Lawman", "backup"),
+    "haggle": ("Operator: Haggle", "Fixer", "haggle"),
+    "field": ("Field Expertise: Jury-rig", "Tech", "field"),
+    "upgrade": ("Upgrade Expertise", "Tech", "maker"),
+    "fabrication": ("Fabrication Expertise", "Tech", "maker"),
+    "invention": ("Invention Expertise", "Tech", "maker"),
+    "pharmaceuticals": ("Pharmaceuticals", "Medtech", "skill:medical tech"),
+    "cryosystem": ("Cryosystem Operation", "Medtech", "skill:medical tech"),
+}
+TECH_SKILLS = ["Basic Tech", "Cybertech", "Electronics/Security Tech", "Weaponstech",
+               "Land Vehicle Tech", "Sea Vehicle Tech", "Air Vehicle Tech"]
+PRICE_DV = [("Cheap/Everyday", 9, "1 hour"), ("Costly", 13, "6 hours"), ("Premium", 17, "1 day"),
+            ("Expensive", 21, "1 week"), ("Very Expensive", 24, "2 weeks"), ("Luxury", 29, "1 month"),
+            ("Super Luxury", 29, "1 month per 10,000eb")]  # Core p.149
+RUMOR_DV = [(13, "Detailed"), (11, "Substantial"), (9, "Typical"), (7, "Vague")]  # Core p.151, Passive
+BACKUP = [  # Core pp.158-159: (max rank, name, stats)
+    (2, "Corporate Security: four rent-a-cops on foot", "Combat 8 · SP 7 · HP 20 · MOVE/BODY 4"),
+    (4, "Local Beat Cops: four cops", "Combat 10 · SP 7 · HP 25 · MOVE/BODY 5"),
+    (7, "Sheriff's Department: two County Mounties", "Combat 14 · SP 13 · HP 35 · MOVE/BODY 4"),
+    (8, "Recovery Zone Marshal: one lone Lawman", "Combat 16 · SP 15 · HP 50 · MOVE/BODY 6"),
+    (9, "C-SWAT: two Psycho Squad heavy hitters", "Combat 15 · SP 18 · HP 35 · MOVE/BODY 4"),
+    (10, "National Law Enforcement / Netwatch", "Combat 14 · SP 11 · HP 35 · MOVE/BODY 6"),
+]
+
+
+def believe_chance(rank: int) -> int:
+    """Core pp.152-153: 2 in 10 at Rank 1-2, +1 per two Ranks, 6 at Rank 9, 7 at Rank 10."""
+    return {1: 2, 2: 2, 3: 3, 4: 3, 5: 4, 6: 4, 7: 5, 8: 5, 9: 6}.get(rank, 7 if rank >= 10 else 0)
+
+
+def backup_tier(rank: int) -> int:
+    return next(n for n, (mx, _, _) in enumerate(BACKUP) if rank <= mx)
+
+
+def role_rank(ch: dict | None, role: str):
+    if not ch:
+        return None
+    return max([r for nm, r in ch["roles"] if nm.strip().lower() == role.lower()], default=None)
+
+
+def role_key(name: str):
+    """Match a /check skill: value to a Role Ability (e.g. 'Interface', 'role:backup', 'Haggle')."""
+    q = name.strip().lower()
+    if q.startswith("role:"):
+        q = q[5:]
+    if q in RA:
+        return q
+    for k, (label, _, _) in RA.items():
+        if q == label.lower() or label.lower().startswith(q) or q in label.lower():
+            return k
+    return None
+
+
+async def tech_skill_auto(i: discord.Interaction, current: str):
+    return [app_commands.Choice(name=s, value=s) for s in TECH_SKILLS if current.lower() in s.lower()]
+
+
+async def do_role(i: discord.Interaction, key: str, dv: int | None = None,
+                  audience: app_commands.Choice[int] | None = None,
+                  evidence: app_commands.Choice[int] | None = None,
+                  price: app_commands.Choice[int] | None = None, tech_skill: str | None = None,
+                  backup_group: app_commands.Choice[int] | None = None, rank: int | None = None,
+                  mod: int = 0, comment: str = "", player: discord.Member | None = None,
+                  secret: bool = False):
+    """Role Ability check, reached through /check skill:<ability>."""
+    ability = app_commands.Choice(name=RA[key][0], value=key)
+    label, role, kind = RA[ability.value]
+    ch = None
+    if rank is None or kind.startswith("skill") or kind in ("haggle", "field", "maker"):
+        ch, err = await character_for(i, player)
+        if err and rank is None:
+            return await i.response.send_message(
+                err + f"\nNo sheet? Add `rank:` (your {role} Rank).", ephemeral=True)
+    r_rank = rank if rank is not None else role_rank(ch, role)
+    if r_rank is None and not kind.startswith("skill") and kind not in ("field", "maker"):
+        return await i.response.send_message(
+            f"No **{role}** Role on {ch['name'] if ch else 'your'} sheet. Add `rank:` to roll anyway.", ephemeral=True)
+
+    def skill_base(name):
+        if not ch:
+            return None
+        k = sheets.find(list(ch["skills"]), sheets.norm(name))
+        return (ch["skills"][k][0], ch["skills"][k][1]) if k else None
+
+    m = f"{mod:+d}" if mod else ""
+    notes, color, desc = [], None, ""
+    title = comment or label
+    expr = None
+    if kind == "rank":  # Rank + 1d10 (Core p.144 / p.199)
+        if kind == "rank" and audience:
+            dv = audience.value
+        expr = f"1d10+{r_rank}{m}"
+        notes.append(f"{label} {r_rank} + 1d10")
+    elif kind == "rumors":  # GM secretly rolls Credibility + 1d10, twice a week (Core p.151)
+        expr = f"1d10+{r_rank}{m}"
+        secret = True
+    elif kind == "haggle":  # COOL + Trading + Operator + 1d10 (Core p.160)
+        sk = skill_base("trading")
+        if not sk and rank is None:
+            return await i.response.send_message("No Trading skill found. Use `rank:` for your full bonus.", ephemeral=True)
+        bonus = (sk[1] if sk else 0) + (r_rank or 0) if rank is None else rank
+        expr = f"1d10+{bonus}{m}"
+        notes.append(f"Trading {sk[1]} + Operator {r_rank} + 1d10" if sk and rank is None else f"+{bonus} + 1d10")
+        notes.append("vs their COOL + Trading + Operator + 1d10. Win: 1 deal of your Operator Rank or lower.")
+    elif kind in ("field", "maker"):  # TECH + Tech skill (+ specialty) + 1d10 (Core pp.147-149)
+        if rank is not None:
+            bonus = rank
+            notes.append(f"+{rank} + 1d10")
+        else:
+            if not tech_skill:
+                return await i.response.send_message("Pick `tech_skill` (the skill the item is repaired with).", ephemeral=True)
+            sk = skill_base(tech_skill)
+            if not sk:
+                return await i.response.send_message(f"No `{tech_skill}` on the sheet.", ephemeral=True)
+            pts = ch.get("points", {}) if ch else {}
+            fe = pts.get("field expertise", 0)
+            if kind == "field":  # sheet already adds Field Expertise to these skills (MISC)
+                bonus = sk[1]
+                notes.append(f"{sk[0]} {sk[1]} (Field Expertise {fe} included) + 1d10")
+            else:  # Field Expertise only counts for non-Maker work, so take it back out
+                spec = pts.get(f"{ability.value} expertise", 0)
+                bonus = sk[1] - fe + spec
+                notes.append(f"{sk[0]} {sk[1] - fe} + {label} {spec} + 1d10")
+        if kind == "maker" and price:
+            n, pdv, t = PRICE_DV[price.value]
+            dv = pdv
+            notes.append(f"{n}: DV{pdv}, takes {t}. Fail = start over halfway (materials kept).")
+        if kind == "field":
+            lasts = (ch.get("points", {}).get("field expertise", 0) * 10) if ch and rank is None else None
+            notes.append("Temporary repair as an Action, same DV as a normal repair."
+                         + (f" Holds {lasts} minutes." if lasts else " Holds 10 min per Rank."))
+        expr = f"1d10+{bonus}{m}"
+    elif kind.startswith("skill"):  # Medtech specialties are skills on the sheet
+        sk = skill_base(kind.split(":", 1)[1])
+        if rank is not None:
+            sk = (label, rank)
+        if not sk:
+            return await i.response.send_message(f"No {label} on the sheet. Use `rank:` for your full bonus.", ephemeral=True)
+        expr = f"1d10+{sk[1]}{m}"
+        notes.append(f"{sk[0]} {sk[1]} + 1d10")
+
+    e = None
+    if expr:
+        r = dice.roll(expr)
+        if not r:
+            return await i.response.send_message(BAD.format(expr), ephemeral=True)
+        e = base_embed(i, header("ROLE ABILITY", title), roll_color(r))
+        desc = big(r["total"]) + f"`{r['text']}`" + explode_line(r)
+        if dv is not None:
+            ok = r["total"] > dv
+            desc += f"\nvs **DV{dv}**: " + ("✅ **SUCCESS**" if ok else "❌ **FAIL**")
+            if kind == "rank" and ability.value == "charismatic" and not ok:
+                notes.append("Fail: you can't ask these fans for the same favor for a week.")
+        if kind == "rumors":
+            tier = next((name for d, name in RUMOR_DV if r["total"] > d), None)
+            desc += "\n" + (f"📰 Beats **{tier}** rumor (Passive DV{dict((n, d) for d, n in RUMOR_DV)[tier]})"
+                             if tier else "📰 No rumor this time.")
+            notes.append("GM rolls this secretly, twice a week (Core p.151).")
+    elif kind == "believe":  # roll 1d10 under the chance; LUCK can't be used (Core p.152)
+        chance = min(10, believe_chance(r_rank) + (evidence.value if evidence else 0))
+        roll = dice.d(10)
+        ok = roll <= chance
+        e = base_embed(i, header("ROLE ABILITY", title), CYAN if ok else DARK_RED)
+        desc = (big(roll) + f"`1d10 [{roll}]` · needs **{chance} or lower** ({chance} in 10)\n"
+                + ("✅ **They buy it.**" if ok else "❌ **They don't buy it.**"))
+        notes.append(f"Credibility {r_rank}" + (f" + evidence {evidence.value}" if evidence and evidence.value else "")
+                     + ". No LUCK on this roll.")
+    elif kind == "backup":  # roll d10 equal or under Backup Rank (Core p.158)
+        tier = backup_group.value if backup_group else backup_tier(r_rank)
+        if tier > backup_tier(r_rank):
+            return await i.response.send_message("You can only call a group of your Backup Rank or lower.", ephemeral=True)
+        roll = dice.d(10)
+        ok = roll <= r_rank
+        e = base_embed(i, header("ROLE ABILITY", title), CYAN if ok else DARK_RED)
+        desc = big(roll) + f"`1d10 [{roll}]` · needs **{r_rank} or lower**\n"
+        if ok:
+            eta = dice.d(6)
+            got = tier
+            extra = ""
+            if eta == 6:
+                if r_rank >= 10 and tier == len(BACKUP) - 1:
+                    extra = "\n🎲 Rolled a 6: **two** backup groups arrive!"
+                else:
+                    got = min(tier + 1, len(BACKUP) - 1)
+                    extra = "\n🎲 Rolled a 6: the next level of backup arrives instead!"
+            _, name, stats = BACKUP[got]
+            desc += f"✅ **Backup is coming** in **{eta}** Round(s) (`1d6 [{eta}]`){extra}\n🚓 **{name}**\n`{stats}`"
+        else:
+            desc += "❌ **No one answers.** You can try again next Turn."
+        notes.append("Abuse it and your Boss will fire or fine you.")
+    e.description = desc
+    if ch:
+        by_line(e, i, ch, player)
+    if notes:
+        e.add_field(name="ℹ️", value="\n".join(notes)[:1024], inline=False)
+    await send(i, e, ch, ephemeral=secret)
+
+
 @bot.tree.command(name="check", description="Roll dice (1d10+12) or a skill from your linked sheet")
 @app_commands.describe(dice_expr="Dice, e.g. 1d10+12 (leave empty if using skill)",
                        skill="Skill from your linked sheet, e.g. Handgun", mod="Extra modifier, e.g. -2",
                        comment="What it's for (optional)", player="GM only: roll from this player's sheet",
-                       secret="Only you see the result")
+                       secret="Only you see the result", dv="DV to beat (optional)",
+                       audience="Charismatic Impact: who you're working on",
+                       evidence="Believability: verifiable evidence in your story",
+                       price="Tech Upgrade/Fabricate/Invent: item's price category (sets DV and time)",
+                       tech_skill="Tech Jury-rig/Upgrade/Fabricate/Invent: TECH skill the item is repaired with",
+                       backup_group="Lawman Backup: call a lower group than your best",
+                       rank="Role Ability Rank, if you have no linked sheet")
 @app_commands.rename(dice_expr="dice")
-@app_commands.autocomplete(skill=skill_auto)
+@app_commands.choices(
+    audience=[app_commands.Choice(name="Single fan (DV8)", value=8),
+              app_commands.Choice(name="Small group, up to 6 (DV10)", value=10),
+              app_commands.Choice(name="Huge group (DV12)", value=12)],
+    evidence=[app_commands.Choice(name="None", value=0),
+              app_commands.Choice(name="1-4 pieces (+1)", value=1),
+              app_commands.Choice(name="5+ pieces (+3)", value=3)],
+    price=[app_commands.Choice(name=f"{n} (DV{d}, {t})", value=k) for k, (n, d, t) in enumerate(PRICE_DV)],
+    backup_group=[app_commands.Choice(name=n.split(":")[0], value=k) for k, (_, n, _) in enumerate(BACKUP)])
+@app_commands.autocomplete(skill=skill_auto, tech_skill=tech_skill_auto)
 async def check(i: discord.Interaction, dice_expr: str | None = None, skill: str | None = None, mod: int = 0,
-                comment: str = "", player: discord.Member | None = None, secret: bool = False):
+                comment: str = "", player: discord.Member | None = None, secret: bool = False,
+                dv: int | None = None, audience: app_commands.Choice[int] | None = None,
+                evidence: app_commands.Choice[int] | None = None,
+                price: app_commands.Choice[int] | None = None, tech_skill: str | None = None,
+                backup_group: app_commands.Choice[int] | None = None, rank: int | None = None):
+    ch = None
+    rk = None
+    if skill:  # Role Abilities ride on /check: "role:<key>" from autocomplete, or a typed name no skill matches
+        if skill.lower().startswith("role:"):
+            rk = role_key(skill)
+        else:
+            ch0 = await cached(i) if SHEETS_ON else None
+            if not (ch0 and sheets.find(list(ch0["skills"]), sheets.norm(skill))):
+                rk = role_key(skill)
+    if rk:
+        return await do_role(i, rk, dv=dv, audience=audience, evidence=evidence, price=price,
+                             tech_skill=tech_skill, backup_group=backup_group, rank=rank, mod=mod,
+                             comment=comment, player=player, secret=secret)
     ch = None
     if skill:
         ch, err = await character_for(i, player)
@@ -195,6 +441,8 @@ async def check(i: discord.Interaction, dice_expr: str | None = None, skill: str
     if ch:
         by_line(e, i, ch, player)
     e.description = big(r["total"]) + f"`{r['text']}`" + explode_line(r)
+    if dv is not None:
+        e.description += f"\nvs **DV{dv}**: " + ("✅ **SUCCESS**" if r["total"] > dv else "❌ **FAIL**")
     await send(i, e, ch, ephemeral=secret)
 
 
@@ -1333,6 +1581,9 @@ async def help_cmd(i: discord.Interaction):
         "• REF 8+ and hit? You get pinged: roll Evasion, press **Dodged** if it's equal or higher.\n"
         "• Mortally Wounded? A **Death Save** button appears on your turn.\n"
         "• GM: `start add next hit heal set crit undo remove gm show end` (`add group:True` = squad, one turn)"), inline=False)
+    e.add_field(name="⭐ Role Abilities", value=(
+        "Also on `/check skill:`. Pick the ⭐ entries: Interface, Charismatic Impact, Credibility, "
+        "Backup, Haggle, Tech Expertise, Medtech. Ranks come from your sheet (or add `rank:`)."), inline=False)
     e.add_field(name="☠️ /crit", value="Rolls a Critical Injury. Pick **Body** or **Head**.", inline=False)
     e.add_field(name="📻 /weather", value="Night City forecast. **season** is optional (random if empty).", inline=False)
     e.set_footer(text="Not sure what to roll? Ask your GM. // " + FOOTER)

@@ -8,7 +8,7 @@ broadcasts, Hustle, and optional character sheets read from Google Sheets.
 
 | Command | What it does |
 |---|---|
-| `/check` | Skill check. `dice:1d10+12` or `skill:Handgun` from a linked sheet. Natural 10/1 explode (Core p.130). |
+| `/check` | Skill check. `dice:1d10+12` or `skill:Handgun` from a linked sheet, optional `dv`. Natural 10/1 explode (Core p.130). Also rolls Role Abilities (⭐ entries): Interface, Charismatic Impact, Credibility, Backup, Haggle, Tech Expertise, Medtech. |
 | `/dice` | Plain dice, e.g. `2d6+3`. No special rules. |
 | `/attack` | To hit + damage. 2+ sixes roll a Critical Injury. Options: `weapon`, `at` (target), `dv`, `half_armor`, `autofire`, `shots` (1-4 separate attacks). REF 8+ targets get a Dodge step after a hit. |
 | `/crit` | Roll on the Critical Injury table (Body / Head). |
