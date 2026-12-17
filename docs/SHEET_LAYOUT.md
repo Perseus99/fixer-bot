@@ -4,6 +4,8 @@ Sheet linking is optional. Without it every command still works with typed numbe
 With it, the bot **reads** (never writes) these cells from a Google Sheet.
 If your sheet is laid out differently, edit `RANGES` in `sheets.py`.
 
+Easiest start: [copy the ready-made template](https://docs.google.com/spreadsheets/d/1nkFgSEZs7DZdu7TAjrEPhBXdVoijD2_ILg-xTYSGqPg/copy), which already uses these cells.
+
 | What | Cell(s) |
 |---|---|
 | Name / Handle | `Chargen!C2` / `Chargen!C3` |

@@ -36,6 +36,8 @@ GM-only commands work for anyone with the `GM_ROLE` Discord role (default `Story
 3. Free 24/7 hosting walkthrough: [docs/ORACLE_SETUP.md](docs/ORACLE_SETUP.md)
 4. Optional Google Sheets linking: [docs/SHEETS_SETUP.md](docs/SHEETS_SETUP.md) and
    [docs/SHEET_LAYOUT.md](docs/SHEET_LAYOUT.md)
+5. Ready-made character sheet that already matches this layout:
+   [make your own copy](https://docs.google.com/spreadsheets/d/1nkFgSEZs7DZdu7TAjrEPhBXdVoijD2_ILg-xTYSGqPg/copy). Set "Bonus eddies" on its Preface tab if your table uses one.
 
 ## Files
 
