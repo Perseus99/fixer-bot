@@ -183,7 +183,7 @@ def generate(net: dict, size: str | None = None, goal: str | None = None, goal_n
     else:
         main = {"Tiny": 2, "Small": random.randint(3, 4), "Medium": random.randint(5, 8),
                 "Large": None}[size]
-        while main is None or main < 7:  # Large: 3d6, re-rolled under 7 (house rule)
+        while size == "Large" and (main is None or main < 7):  # Large: 3d6, re-rolled under 7 (house rule)
             main = d(6) + d(6) + d(6)
         add_main(net, main)
         nb = _branch_count(size, main)
