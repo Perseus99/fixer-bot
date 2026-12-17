@@ -16,6 +16,7 @@ broadcasts, Hustle, and optional character sheets read from Google Sheets.
 | `/hustle` | A week of Hustle using Role + Rank. |
 | `/link`, `/sheet`, `/portrait` | Link a Google Sheet, check the link, add a character picture. |
 | `/init …` | Combat tracker: `start join add next hit heal set crit undo remove gm show end`. `add group:True` = NPC squad sharing one turn. |
+| `/net …` | NET Architecture map as a neon image: `new` (Core random generator, house-rule sizes Tiny–Large with a chosen goal floor, or blank; branches can loop back), `set branch reveal move status gm show end`. |
 | `/help` | Beginner-friendly guide (only the caller sees it). |
 
 GM-only commands work for anyone with the `GM_ROLE` Discord role (default `Storyteller`) or *Manage Server*.

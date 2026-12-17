@@ -1,4 +1,5 @@
 """Fixer Bot: Cyberpunk RED Discord bot. Run: python bot.py (token in .env)."""
+import asyncio
 import os
 import random
 import re
@@ -11,6 +12,7 @@ from dotenv import load_dotenv
 import combat
 import dice
 import hustle as hustle_tbl
+import netmap
 import sheets
 
 load_dotenv()
@@ -464,12 +466,13 @@ async def plain_dice(i: discord.Interaction, dice_expr: str, comment: str = ""):
                        at="Who you're shooting at (from the fight tracker)",
                        dv="DV to beat; if given, hit/miss is decided automatically",
                        half_armor="Melee / Martial Arts: ignore half the target's armor",
-                       autofire="Autofire: 3 for SMGs, 4 for Assault Rifles (needs dv)",
+                       autofire="Autofire multiplier from the weapon's stats (needs dv)",
                        mod="Extra attack modifier, e.g. -8 for Aimed Shot", comment="Weapon/target (optional)",
                        player="GM only: attack with this player's sheet",
                        shots="Separate attacks at the same target (e.g. 2 for a ROF 2 weapon)")
-@app_commands.choices(target=TARGETS, autofire=[app_commands.Choice(name="SMG (x3 max)", value=3),
-                                                app_commands.Choice(name="Assault Rifle (x4 max)", value=4)])
+@app_commands.choices(target=TARGETS, autofire=[app_commands.Choice(name="x3 (SMG, Machine Pistol 3)", value=3),
+                                                app_commands.Choice(name="x4 (Assault Rifle, Autofire 4)", value=4),
+                                                app_commands.Choice(name="x5 (Autofire 5, Interface RED 5)", value=5)])
 @app_commands.autocomplete(weapon=weapon_auto)
 async def attack(i: discord.Interaction, target: app_commands.Choice[str], weapon: str | None = None,
                  attack: str | None = None, damage: str | None = None, at: str | None = None,
@@ -1021,7 +1024,7 @@ class AttackState:
             else:
                 how = ("Roll `/check skill: Evasion` once per shot. Tap a shot only if your Evasion is "
                        "**equal or higher** than its attack (ties go to the defender), then **Confirm**.")
-            return (DodgeView(self), (f"🌀 {self.target.upper()} CAN DODGE (REF 8+)", miss_note + how),
+            return (DodgeView(self), (f"🌀 {self.target.upper()} CAN DODGE", miss_note + how),
                     (lambda p: f"🌀 {p}: **{self.target}** is hit! Dodge? ({who} decides)" if p else None))
         self.done = True
         return None, ("✅ HIT", miss_note + await self.apply(channel)), None
@@ -1394,11 +1397,15 @@ async def init_heal(i: discord.Interaction, name: str, amount: int):
 
 @init.command(name="set", description="GM: fix stats by hand")
 @app_commands.describe(name="Who", hp="Current HP", max_hp="Max HP", sp_head="Head SP", sp_body="Body SP",
-                       penalty="Death Save penalty", init_value="Initiative total (re-sorts)", dead="Mark dead/alive")
+                       penalty="Death Save penalty", init_value="Initiative total (re-sorts)", dead="Mark dead/alive",
+                       can_dodge="Dodge bullets: Yes (e.g. Reflex Co-Processor), No, or Auto (REF 8+)")
+@app_commands.choices(can_dodge=[app_commands.Choice(name="Yes", value="yes"), app_commands.Choice(name="No", value="no"),
+                                 app_commands.Choice(name="Auto (REF 8+)", value="auto")])
 @app_commands.autocomplete(name=name_auto)
 async def init_set(i: discord.Interaction, name: str, hp: int | None = None, max_hp: int | None = None,
                    sp_head: int | None = None, sp_body: int | None = None, penalty: int | None = None,
-                   init_value: int | None = None, dead: bool | None = None):
+                   init_value: int | None = None, dead: bool | None = None,
+                   can_dodge: app_commands.Choice[str] | None = None):
     if not await gm_only(i):
         return
     fight = await need_fight(i)
@@ -1412,6 +1419,8 @@ async def init_set(i: discord.Interaction, name: str, hp: int | None = None, max
                  ("penalty", penalty), ("dead", dead)):
         if v is not None:
             c[k] = v
+    if can_dodge:
+        c["dodge"] = {"yes": True, "no": False}.get(can_dodge.value)
     if init_value is not None:
         cur = fight["combatants"][fight["turn"]] if fight["turn"] >= 0 else None
         for m in (combat.group_members(fight, c["group"]) if c.get("group") else [c]):
@@ -1537,6 +1546,286 @@ async def init_end(i: discord.Interaction):
 bot.tree.add_command(init)
 
 
+# ---------- /net: NET Architecture map (image) ----------
+NETS = netmap.load_all()
+WHAT = [app_commands.Choice(name=n, value=v) for n, v in (
+    ("File", "file"), ("Password", "password"), ("Control Node", "node"), ("Black ICE", "ice"),
+    ("Demon", "demon"), ("Empty", "empty"))]
+net = app_commands.Group(name="net", description="NET Architecture map (GM)")
+
+
+def save_nets():
+    netmap.save_all(NETS)
+
+
+async def map_message(n: dict, gm: bool = False, note: str = ""):
+    buf = await asyncio.to_thread(netmap.render, n, gm)
+    f = discord.File(buf, filename="netmap.png")
+    e = discord.Embed(color=RED if not gm else discord.Color.from_rgb(200, 60, 255), description=note or None)
+    e.set_image(url="attachment://netmap.png")
+    e.set_footer(text=FOOTER + " // NET")
+    return e, f
+
+
+async def net_refresh(channel, key: str, repost: bool = False, note: str = ""):
+    """Update the pinned public map in place, or (repost) post a fresh one at the bottom of the chat,
+    delete the old one and pin the new one (house rule: re-show the map on every reveal/move/status)."""
+    n = NETS.get(key)
+    if not n or channel is None:
+        return
+    e, f = await map_message(n, note=note)
+    if n.get("msg_id") and not repost:
+        try:
+            await channel.get_partial_message(n["msg_id"]).edit(embed=e, attachments=[f])
+            return
+        except discord.HTTPException:
+            e, f = await map_message(n)
+    if n.get("msg_id") and repost:
+        try:
+            await channel.get_partial_message(n["msg_id"]).delete()
+        except discord.HTTPException:
+            pass
+    msg = await channel.send(embed=e, file=f)
+    n["msg_id"] = msg.id
+    save_nets()
+    try:
+        await msg.pin()
+    except discord.HTTPException:
+        pass
+
+
+async def need_net(i: discord.Interaction):
+    n = NETS.get(str(i.channel_id))
+    if not n:
+        await i.response.send_message("No NET map in this channel. GM: `/net new`.", ephemeral=True)
+    return n
+
+
+async def net_floor(i: discord.Interaction, n: dict, floor: str):
+    fid = netmap.norm_fid(floor)
+    if fid not in n["floors"]:
+        await i.response.send_message(f"No floor `{floor}` on this map (e.g. `5` or `5b`).", ephemeral=True)
+        return None
+    return fid
+
+
+async def net_done(i: discord.Interaction, text: str, note: str = ""):
+    """note = public caption; a note re-posts the map at the bottom of the chat."""
+    await i.response.send_message(text, ephemeral=True)
+    await net_refresh(i.channel, str(i.channel_id), repost=bool(note), note=note)
+
+
+@net.command(name="new", description="GM: start a NET map in this channel")
+@app_commands.describe(name="e.g. Arasaka Subnet", difficulty="Sets Password/File/Node DVs (Core p.210)",
+                       runner="The Netrunner (player)", runner_name="Runner name if not a player (or to override)",
+                       random="Build it from the Core tables (3d6 floors, branches, Lobby + Body)",
+                       floors="Blank floors to fill yourself with /net set (if not random)",
+                       size="Random map size (house rules): Tiny 2, Small 3-4, Medium 5-8, Large 7-18 floors",
+                       goal="Random map: what the bottom floor is (empty = Core roll; Tiny = Control Node)",
+                       goal_name="Label for the goal, e.g. Vault Door or Payroll")
+@app_commands.choices(difficulty=[app_commands.Choice(name=f"{d} (DV{netmap.DIFF_DV[d]})", value=d)
+                                  for d in netmap.DIFFICULTIES],
+                      size=[app_commands.Choice(name=n, value=n) for n in netmap.SIZES],
+                      goal=[app_commands.Choice(name="Control Node", value="node"),
+                            app_commands.Choice(name="File", value="file")])
+async def net_new(i: discord.Interaction, name: str, difficulty: app_commands.Choice[str] | None = None,
+                  runner: discord.Member | None = None, runner_name: str | None = None,
+                  random: bool = False, floors: app_commands.Range[int, 1, 30] = 6,
+                  size: app_commands.Choice[str] | None = None, goal: app_commands.Choice[str] | None = None,
+                  goal_name: str = ""):
+    if not await gm_only(i):
+        return
+    key = str(i.channel_id)
+    if key in NETS:
+        return await i.response.send_message("There's already a NET map here. `/net end` it first.", ephemeral=True)
+    if difficulty is None and not (size and size.value == "Tiny"):
+        return await i.response.send_message("Pick a `difficulty` (only Tiny defaults to Basic).", ephemeral=True)
+    diff = difficulty.value if difficulty else "Basic"
+    rname = runner_name or (runner.display_name if runner else "Runner")
+    n = netmap.new_net(name, diff, rname, runner.id if runner else None)
+    if random or size:
+        total, nb = netmap.generate(n, size.value if size else None, goal.value if goal else None, goal_name)
+        loops = sum(1 for b in n["branches"] if b.get("to"))
+        info = (f"{size.value}: **{total}** floors deep, **{nb}** branch(es) ({loops} loop back)." if size
+                else f"Rolled **{total}** floors, **{nb}** branch(es) from the Core tables.")
+    else:
+        netmap.add_main(n, floors)
+        info = f"**{floors}** blank floors. Fill them with `/net set`."
+    NETS[key] = n
+    save_nets()
+    await i.response.send_message(f"🕸️ NET map **{name}** ready. {info} Check it with `/net gm`.", ephemeral=True)
+    await net_refresh(i.channel, key)
+
+
+@net.command(name="set", description="GM: set what's on a floor")
+@app_commands.describe(floor="Floor, e.g. 5 or 5b", what="What's behind the door",
+                       name="ICE e.g. 'Hellhound x2, Killer'; Demon e.g. Imp; Node/File label e.g. Cameras",
+                       dv="DV (Password/File/Control Node)", rez="REZ for custom ICE/Demon")
+@app_commands.choices(what=WHAT)
+async def net_set(i: discord.Interaction, floor: str, what: app_commands.Choice[str],
+                  name: str = "", dv: int | None = None, rez: int | None = None):
+    if not await gm_only(i):
+        return
+    n = await need_net(i)
+    if not n:
+        return
+    fid = await net_floor(i, n, floor)
+    if not fid:
+        return
+    fl = n["floors"][fid]
+    fl.update({"kind": what.value, "name": "", "dv": None, "ice": [], "status": ""})
+    if what.value in ("ice", "demon"):
+        fl["ice"] = netmap.parse_ice(name or ("Black ICE" if what.value == "ice" else "Demon"), rez)
+        fl["name"] = name if what.value == "demon" else ""
+    else:
+        fl["name"] = name
+        fl["dv"] = dv if dv is not None else (netmap.DIFF_DV[n["difficulty"]] if what.value in ("file", "password", "node") else None)
+    save_nets()
+    await net_done(i, f"Floor {fid}: {what.name}" + (f" {name}" if name else "") + (f" DV{fl['dv']}" if fl["dv"] else ""))
+
+
+@net.command(name="branch", description="GM: add a branch splitting off below a floor")
+@app_commands.describe(from_floor="Main floor it splits from (2 or deeper, Core p.210)", floors="How many floors",
+                       loop="House rule: the branch's last floor links back into the main floor at the same depth")
+@app_commands.rename(from_floor="from")
+async def net_branch(i: discord.Interaction, from_floor: int, floors: app_commands.Range[int, 1, 15],
+                     loop: bool = False):
+    if not await gm_only(i):
+        return
+    n = await need_net(i)
+    if not n:
+        return
+    if not 2 <= from_floor <= n["main"]:
+        return await i.response.send_message(
+            f"Branches split off after floor 2 (Core p.210). Pick 2 to {n['main']}.", ephemeral=True)
+    if loop and from_floor + floors > n["main"]:
+        return await i.response.send_message(
+            f"A loop links back into the main floor at the same depth, so the branch can't go past floor {n['main']}.",
+            ephemeral=True)
+    rejoin = from_floor + floors if loop else None
+    letter = netmap.add_branch(n, from_floor, floors, rejoin)
+    warn = f" Loops back into floor {rejoin}." if rejoin else ""
+    if not loop and from_floor + floors >= n["main"]:
+        warn += " ⚠️ It's as deep as the main shaft: the main shaft should be the longest (it holds the bottom)."
+    save_nets()
+    await net_done(i, f"Branch **{letter}**: floors {from_floor + 1}{letter}–{from_floor + floors}{letter} "
+                      f"(blank, fill with `/net set`).{warn}")
+
+
+@net.command(name="reveal", description="GM: reveal floors from the top down to a floor")
+@app_commands.describe(to="Deepest floor to reveal, e.g. 5 or 6b",
+                       mode="Pathfinder = type only (no DVs); Explore = everything")
+@app_commands.choices(mode=[app_commands.Choice(name="Pathfinder (type only)", value="pf"),
+                            app_commands.Choice(name="Explore (full)", value="explored")])
+async def net_reveal(i: discord.Interaction, to: str, mode: app_commands.Choice[str]):
+    if not await gm_only(i):
+        return
+    n = await need_net(i)
+    if not n:
+        return
+    fid = await net_floor(i, n, to)
+    if not fid:
+        return
+    rank = netmap.STATES.index
+    for f in netmap.path_to(n, fid):
+        fl = n["floors"][f]
+        if rank(fl["state"]) < rank(mode.value):
+            fl["state"] = mode.value
+    save_nets()
+    await net_done(i, f"Revealed down to {fid} ({mode.name}).",
+                   "🛰️ **Pathfinder** maps new floors." if mode.value == "pf" else "🛰️ New floors revealed.")
+
+
+@net.command(name="move", description="GM: move the runner to a floor (it counts as explored)")
+@app_commands.describe(floor="e.g. 3 or 5b")
+async def net_move(i: discord.Interaction, floor: str):
+    if not await gm_only(i):
+        return
+    n = await need_net(i)
+    if not n:
+        return
+    fid = await net_floor(i, n, floor)
+    if not fid:
+        return
+    n["pos"] = fid
+    n["floors"][fid]["state"] = "explored"
+    save_nets()
+    await net_done(i, f"{n['runner']} is on floor {fid}.", f"▶ **{n['runner']}** moves to floor **{fid}**.")
+
+
+@net.command(name="status", description="GM: tag a floor (OPEN, COPIED...) or update ICE REZ")
+@app_commands.describe(floor="e.g. 2 or 5b", text="Tag like OPEN, COPIED, CONTROLLED, DEREZZED (empty clears)",
+                       rez="New REZ for the ICE/Demon", ice="Which ICE on the floor (1-4), default 1")
+async def net_status(i: discord.Interaction, floor: str, text: str | None = None, rez: int | None = None,
+                     ice: app_commands.Range[int, 1, 4] = 1):
+    if not await gm_only(i):
+        return
+    n = await need_net(i)
+    if not n:
+        return
+    fid = await net_floor(i, n, floor)
+    if not fid:
+        return
+    fl = n["floors"][fid]
+    out = []
+    if rez is not None:
+        if ice > len(fl["ice"]):
+            return await i.response.send_message("No ICE with that number on this floor.", ephemeral=True)
+        fl["ice"][ice - 1]["rez"] = max(0, rez)
+        out.append(f"{fl['ice'][ice - 1]['name']} REZ {max(0, rez)}")
+        if fl["ice"] and all(x["rez"] <= 0 for x in fl["ice"]) and text is None:
+            fl["status"] = "DEREZZED"
+            out.append("all ICE derezzed")
+    if text is not None:
+        fl["status"] = text.strip()[:16]
+        out.append(f"tag '{fl['status']}'" if fl["status"] else "tag cleared")
+    if not out:
+        return await i.response.send_message("Give `text` and/or `rez`.", ephemeral=True)
+    save_nets()
+    await net_done(i, f"Floor {fid}: " + ", ".join(out), f"⚡ Floor **{fid}** updated." if n["floors"][fid]["state"] != "hidden" else "")
+
+
+@net.command(name="gm", description="GM: see the full map with every floor and DV (only you)")
+async def net_gm(i: discord.Interaction):
+    if not await gm_only(i):
+        return
+    n = await need_net(i)
+    if not n:
+        return
+    await i.response.defer(ephemeral=True)
+    e, f = await map_message(n, gm=True)
+    await i.followup.send(embed=e, file=f, ephemeral=True)
+
+
+@net.command(name="show", description="Re-post the NET map at the bottom of the chat")
+async def net_show(i: discord.Interaction):
+    n = await need_net(i)
+    if not n:
+        return
+    await i.response.send_message("🕸️ Map re-posted.", ephemeral=True)
+    await net_refresh(i.channel, str(i.channel_id), repost=True)
+
+
+@net.command(name="end", description="GM: close the NET map")
+async def net_end(i: discord.Interaction):
+    if not await gm_only(i):
+        return
+    n = await need_net(i)
+    if not n:
+        return
+    if n.get("msg_id"):
+        try:
+            await i.channel.get_partial_message(n["msg_id"]).unpin()
+        except discord.HTTPException:
+            pass
+    del NETS[str(i.channel_id)]
+    save_nets()
+    await i.response.send_message(f"🔌 **{n['name']}**: run over, map closed.")
+
+
+bot.tree.add_command(net)
+
+
 async def at_auto(i: discord.Interaction, current: str):
     return await name_auto(i, current)
 
@@ -1578,12 +1867,13 @@ async def help_cmd(i: discord.Interaction):
         "• `/attack ... at:<name>`: target someone. The GM presses Hit/Miss and damage is applied for you.\n"
         "  `half_armor` for melee/Martial Arts, `autofire` + `dv` for SMGs/rifles.\n"
         "• `shots:2` = two separate attacks (ROF 2) in one roll.\n"
-        "• REF 8+ and hit? You get pinged: roll Evasion, press **Dodged** if it's equal or higher.\n"
+        "• REF 8+ (or GM `/init set can_dodge`) and hit? You get pinged: roll Evasion, press **Dodged** if it's equal or higher.\n"
         "• Mortally Wounded? A **Death Save** button appears on your turn.\n"
         "• GM: `start add next hit heal set crit undo remove gm show end` (`add group:True` = squad, one turn)"), inline=False)
     e.add_field(name="⭐ Role Abilities", value=(
         "Also on `/check skill:`. Pick the ⭐ entries: Interface, Charismatic Impact, Credibility, "
         "Backup, Haggle, Tech Expertise, Medtech. Ranks come from your sheet (or add `rank:`)."), inline=False)
+    e.add_field(name="🕸️ /net", value="NET map for Netrunners. The GM builds and reveals it; `/net show` re-posts it.", inline=False)
     e.add_field(name="☠️ /crit", value="Rolls a Critical Injury. Pick **Body** or **Head**.", inline=False)
     e.add_field(name="📻 /weather", value="Night City forecast. **season** is optional (random if empty).", inline=False)
     e.set_footer(text="Not sure what to roll? Ask your GM. // " + FOOTER)

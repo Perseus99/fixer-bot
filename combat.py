@@ -65,8 +65,18 @@ def find(fight: dict, name: str):
     return hits[0] if len(hits) == 1 else None
 
 
+def has_crit(c: dict, name: str) -> bool:
+    return any(x.strip().lower() == name.lower() for x in c.get("crits", []))
+
+
 def can_dodge(c: dict) -> bool:
-    """REF 8+ can dodge Ranged Attacks with Evasion (Core p.172)."""
+    """REF 8+ can dodge Ranged Attacks with Evasion (Core p.172).
+    Dismembered Leg: cannot dodge (Core p.187). GM override c["dodge"] covers the
+    Reflex Co-Processor etc. (Black Chrome; Interface RED 2 and 5)."""
+    if has_crit(c, "Dismembered Leg"):
+        return False
+    if c.get("dodge") is not None:
+        return c["dodge"]
     return (c.get("ref_stat") if c.get("ref_stat") is not None else c["ref"]) >= 8
 
 
@@ -172,7 +182,7 @@ def add_crit(c: dict, crit: dict):
 def apply_hit(c: dict, dmg: int, location: str = "body", half_armor: bool = False,
               crit: dict | None = None, attack: bool = True) -> dict:
     """Core p.186: subtract SP, rest to HP; any damage through ablates SP by 1.
-    Head (Aimed Shot): damage through x2. Melee/Martial Arts ignore half SP (round up).
+    Head (Aimed Shot): damage through x2 (x3 with Cracked Skull, Core p.188). Melee/Martial Arts ignore half SP (round up).
     Critical Injury: +5 Bonus Damage straight to HP (doesn't ablate).
     Mortally Wounded targets hit by an Attack suffer a Critical Injury and +1 Death Save Penalty."""
     key = "sp_head" if location == "head" else "sp_body"
@@ -180,7 +190,7 @@ def apply_hit(c: dict, dmg: int, location: str = "body", half_armor: bool = Fals
     eff = sp - math.ceil(sp / 2) if half_armor else sp
     through = max(0, dmg - eff)
     if location == "head":
-        through *= 2
+        through *= 3 if has_crit(c, "Cracked Skull") else 2
     was_mortal = c["hp"] < 1
     c["hp"] -= through
     ablated = through > 0 and sp > 0
