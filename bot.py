@@ -218,7 +218,8 @@ async def plain_dice(i: discord.Interaction, dice_expr: str, comment: str = ""):
                        half_armor="Melee / Martial Arts: ignore half the target's armor",
                        autofire="Autofire: 3 for SMGs, 4 for Assault Rifles (needs dv)",
                        mod="Extra attack modifier, e.g. -8 for Aimed Shot", comment="Weapon/target (optional)",
-                       player="GM only: attack with this player's sheet")
+                       player="GM only: attack with this player's sheet",
+                       shots="Separate attacks at the same target (e.g. 2 for a ROF 2 weapon)")
 @app_commands.choices(target=TARGETS, autofire=[app_commands.Choice(name="SMG (x3 max)", value=3),
                                                 app_commands.Choice(name="Assault Rifle (x4 max)", value=4)])
 @app_commands.autocomplete(weapon=weapon_auto)
@@ -226,7 +227,7 @@ async def attack(i: discord.Interaction, target: app_commands.Choice[str], weapo
                  attack: str | None = None, damage: str | None = None, at: str | None = None,
                  dv: int | None = None, half_armor: bool = False,
                  autofire: app_commands.Choice[int] | None = None, mod: int = 0, comment: str = "",
-                 player: discord.Member | None = None):
+                 player: discord.Member | None = None, shots: app_commands.Range[int, 1, 4] = 1):
     ch = None
     if weapon:
         ch, err = await character_for(i, player)
@@ -241,6 +242,8 @@ async def attack(i: discord.Interaction, target: app_commands.Choice[str], weapo
         attack = attack or f"1d10+{hit}"
         damage = damage or dmg_expr
         comment = comment or wn
+    if autofire and shots > 1:
+        return await i.response.send_message("Autofire is one attack. Leave `shots` at 1.", ephemeral=True)
     if autofire and dv is None:
         return await i.response.send_message("Autofire needs a `dv` (from the Autofire range table).", ephemeral=True)
     if not attack or (not damage and not autofire):
@@ -253,48 +256,66 @@ async def attack(i: discord.Interaction, target: app_commands.Choice[str], weapo
             return await i.response.send_message(f"No one called `{at}` in this channel's fight.", ephemeral=True)
     if mod:
         attack += f"{mod:+d}"
-    a = dice.roll(attack)
-    if not a:
-        return await i.response.send_message(BAD.format(attack), ephemeral=True)
 
-    # Damage
-    if autofire:
-        af = combat.autofire(a["total"], dv, autofire.value)
-        dmg_total = af["damage"] if af["hit"] else 0
-        dmg_text = (f"2d6 [{af['dice'][0]}, {af['dice'][1]}] × {af['mult']}" if af["hit"]
-                    else f"Missed DV{dv}")
-        is_crit = af["hit"] and af["crit"]
-    else:
-        dmg = dice.damage(damage)
-        if not dmg:
-            return await i.response.send_message(BAD.format(damage), ephemeral=True)
-        dmg_total, dmg_text, is_crit = dmg["total"], dmg["text"], dmg["crit"]
-    crit = dice.crit(target.value) if is_crit else None
+    # Roll every shot: its own attack roll, damage roll and crit check (Core: each ROF attack is separate)
+    rolls = []
+    for _ in range(shots):
+        a = dice.roll(attack)
+        if not a:
+            return await i.response.send_message(BAD.format(attack), ephemeral=True)
+        if autofire:
+            af = combat.autofire(a["total"], dv, autofire.value)
+            dmg_total = af["damage"] if af["hit"] else 0
+            dmg_text = (f"2d6 [{af['dice'][0]}, {af['dice'][1]}] × {af['mult']}" if af["hit"]
+                        else f"Missed DV{dv}")
+            is_crit = af["hit"] and af["crit"]
+        else:
+            dmg = dice.damage(damage)
+            if not dmg:
+                return await i.response.send_message(BAD.format(damage), ephemeral=True)
+            dmg_total, dmg_text, is_crit = dmg["total"], dmg["text"], dmg["crit"]
+        rolls.append({"a": a, "dmg": dmg_total, "dmg_text": dmg_text,
+                      "crit": dice.crit(target.value) if is_crit else None})
 
     title = f"{comment} → {tgt['name']}" if tgt and comment else (f"→ {tgt['name']}" if tgt else comment)
-    e = base_embed(i, header("AUTOFIRE" if autofire else "ATTACK", title), roll_color(a) if a["explode"] else RED)
+    if shots > 1:
+        title = (title + f" ×{shots}").strip()
+    a0 = rolls[0]["a"]
+    e = base_embed(i, header("AUTOFIRE" if autofire else "ATTACK", title),
+                   roll_color(a0) if shots == 1 and a0["explode"] else RED)
     if ch:
         by_line(e, i, ch, player)
-    hit_line = f"`{a['text']}`" + explode_line(a) + (f"\nvs **DV{dv}**" if dv is not None else "")
-    e.add_field(name="🎯 TO HIT", value=big(a["total"]) + hit_line, inline=True)
-    e.add_field(name=f"💥 DAMAGE ({target.name})", value=big(dmg_total) + f"`{dmg_text}`", inline=True)
-    if crit:
-        e.add_field(name="​", value=crit_table(crit, target.name), inline=False)
+    if shots == 1:
+        r = rolls[0]
+        hit_line = f"`{a0['text']}`" + explode_line(a0) + (f"\nvs **DV{dv}**" if dv is not None else "")
+        e.add_field(name="🎯 TO HIT", value=big(a0["total"]) + hit_line, inline=True)
+        e.add_field(name=f"💥 DAMAGE ({target.name})", value=big(r["dmg"]) + f"`{r['dmg_text']}`", inline=True)
+        if r["crit"]:
+            e.add_field(name="​", value=crit_table(r["crit"], target.name), inline=False)
+    else:
+        for k, r in enumerate(rolls, 1):
+            e.add_field(name=f"SHOT {k}", value=(
+                f"🎯 **{r['a']['total']}** `{r['a']['text']}`" + explode_line(r["a"]) +
+                f"\n💥 **{r['dmg']}** `{r['dmg_text']}`" + (f"\n☠️ **{r['crit']['name']}**" if r["crit"] else "")),
+                inline=True)
+        if dv is not None:
+            e.add_field(name="​", value=f"vs **DV{dv}** ({target.name})", inline=False)
+        for k, r in enumerate(rolls, 1):
+            if r["crit"]:
+                e.add_field(name=f"☠️ SHOT {k}", value=crit_table(r["crit"], target.name), inline=False)
 
     if not tgt:
         return await send(i, e, ch)
-    payload = {"target": tgt["name"], "dmg": dmg_total, "loc": target.value, "half": half_armor, "crit": crit}
-    if dv is not None:
-        hit_ok = a["total"] > dv and (not autofire or dmg_total > 0)  # ties go to the defender
-        if hit_ok:
-            result = await apply_attack(i.channel, str(i.channel_id), payload)
-            e.add_field(name="✅ HIT", value=result, inline=False)
-        else:
-            e.add_field(name="❌ MISS", value=f"Didn't beat DV{dv}.", inline=False)
-        return await send(i, e, ch)
-    view = HitView(str(i.channel_id), payload)
-    e.add_field(name="⏳ GM", value="Hit or miss?", inline=False)
-    await send(i, e, ch, view=view)
+    atk = AttackState(str(i.channel_id), tgt, target.value, half_armor, rolls)
+    if dv is not None:  # range checked automatically, per shot (defender wins ties)
+        for sh in atk.shots:
+            sh["hit"] = sh["atk"] > dv and sh["dmg"] > 0 if autofire else sh["atk"] > dv
+        e.add_field(name="⏳", value="…", inline=False)
+        view, status, ping = await atk.after_range(i.channel)
+        set_status(e, *status)
+        return await send(i, e, ch, view=view, content=ping(atk.ping(i.guild)) if ping else None)
+    e.add_field(name="⏳ GM", value="Hit or miss? (range)", inline=False)
+    await send(i, e, ch, view=RangeView(atk))
 
 
 # ---------- portraits ----------
@@ -310,9 +331,12 @@ def portrait_path(sheet_id: str):
     return None
 
 
-async def send(i: discord.Interaction, e: discord.Embed, ch=None, ephemeral: bool = False, view=None):
+async def send(i: discord.Interaction, e: discord.Embed, ch=None, ephemeral: bool = False, view=None,
+               content: str | None = None):
     """Send an embed, adding the character's portrait as a thumbnail if there is one."""
     kw = {"embed": e, "ephemeral": ephemeral}
+    if content:
+        kw["content"] = content
     if view is not None:
         kw["view"] = view
     path = portrait_path(ch["id"]) if ch else None
@@ -567,6 +591,11 @@ TAGS = {"Unhurt": ("OK", "\u001b[1;32m"), "Lightly Wounded": ("LIGHT", "\u001b[1
 SIDE_COL = {"pc": "34", "ally": "36", "enemy": "31"}
 
 
+def unit_name(c: dict) -> str:
+    """Name for turn announcements: the group's name for grouped NPCs."""
+    return c.get("group") or c["name"]
+
+
 def side(c: dict) -> str:
     return "pc" if not c["npc"] else ("ally" if c.get("ally") else "enemy")
 
@@ -577,17 +606,31 @@ def tracker_text(fight: dict, gm: bool = False) -> str:
                            "\u001b[1;32m", "\u001b[1;37m", "\u001b[0m")
     cs = fight["combatants"]
     cur = cs[fight["turn"]] if 0 <= fight["turn"] < len(cs) else None
-    w = max([len(c["name"]) for c in cs] + [6])
+    w = max([len(c["name"]) + (3 if c.get("group") else 0) for c in cs]
+            + [len(c["group"]) + 4 for c in cs if c.get("group")] + [6])
     rnd = f"ROUND {fight['round']:02d}" if fight["round"] else "STANDBY"
-    act = f" // ACTIVE: {cur['name'].upper()}" if cur else " // GM: /init next"
+    act = f" // ACTIVE: {unit_name(cur).upper()}" if cur else " // GM: /init next"
     lines = [f"{R}◢◤ COMBAT // {rnd}{act} ◢◤{X}" + (f" {M}[GM VIEW]{X}" if gm else "")]
+    seen_groups = set()
     for c in cs:
         state, _ = combat.wound(c)
         tag, tcol = TAGS[state]
-        is_cur = c is cur
-        mark = f"{Y}▶{X}" if is_cur else " "
-        ncol = f"\u001b[1;{'40;' if is_cur else ''}{SIDE_COL[side(c)]}m"  # bold side color; dark bar if active
-        row = f"{mark} {ncol}{c['init']:>2} {c['name'].upper():<{w}}{X}"
+        g = c.get("group")
+        if g and g not in seen_groups:  # group header row: one shared Initiative slot
+            seen_groups.add(g)
+            is_cur = combat.same_unit(c, cur)
+            mark = f"{Y}▶{X}" if is_cur else " "
+            hcol = f"\u001b[1;{'40;' if is_cur else ''}{SIDE_COL[side(c)]}m"
+            label = f"{g.upper()} ×{len(combat.group_members(fight, g))}"
+            lines.append(f"{mark} {hcol}{c['init']:>2} {label:<{w}}{X}")
+        if g:
+            ncol = f"\u001b[1;{SIDE_COL[side(c)]}m"
+            row = f"  {ncol}   └ {c['name'].upper():<{w - 2}}{X}"
+        else:
+            is_cur = c is cur
+            mark = f"{Y}▶{X}" if is_cur else " "
+            ncol = f"\u001b[1;{'40;' if is_cur else ''}{SIDE_COL[side(c)]}m"  # bold side color; dark bar if active
+            row = f"{mark} {ncol}{c['init']:>2} {c['name'].upper():<{w}}{X}"
         if c["npc"] and not gm:
             row += f" {tcol}[{tag}]{X}"
         else:
@@ -659,37 +702,223 @@ async def apply_attack(channel, key: str, p: dict) -> str:
     return text
 
 
-class HitView(discord.ui.View):
-    """GM decides hit or miss for a targeted attack."""
+def set_status(e: discord.Embed, name: str, value: str):
+    """The last embed field is always the attack's status line."""
+    e.set_field_at(len(e.fields) - 1, name=name, value=value, inline=False)
 
-    def __init__(self, key: str, payload: dict):
+
+class AttackState:
+    """One /attack at a tracked target. Table house rule: GM checks range (Hit/Miss) first;
+    then a REF 8+ target may dodge each hit with Evasion (defender wins ties, Core)."""
+
+    def __init__(self, key: str, tgt: dict, loc: str, half: bool, rolls: list):
+        self.key, self.target, self.uid = key, tgt["name"], tgt.get("uid")
+        self.npc, self.can_dodge = tgt["npc"], combat.can_dodge(tgt)
+        self.loc, self.half = loc, half
+        self.shots = [{"n": k, "atk": r["a"]["total"], "dmg": r["dmg"], "crit": r["crit"], "hit": True,
+                       "dodged": False} for k, r in enumerate(rolls, 1)]
+        self.done = False
+
+    @property
+    def multi(self) -> bool:
+        return len(self.shots) > 1
+
+    def hits(self):
+        return [s for s in self.shots if s["hit"]]
+
+    def ping(self, guild) -> str | None:
+        if self.uid:
+            return f"<@{self.uid}>"
+        role = discord.utils.get(guild.roles, name=GM_ROLE) if guild else None
+        return role.mention if role else None
+
+    async def apply(self, channel) -> str:
+        fight = FIGHTS.get(self.key)
+        c = combat.find(fight, self.target) if fight else None
+        if not c:
+            return "Target is no longer in the fight."
+        landed = [s for s in self.hits() if not s["dodged"]]
+        lines = [f"Shot {s['n']}: 🌀 dodged" for s in self.hits() if s["dodged"]] if self.multi else []
+        if landed:
+            combat.snapshot(fight)  # one undo step for the whole attack
+        for s in landed:  # in order, so armor ablation stacks between shots
+            r = combat.apply_hit(c, s["dmg"], self.loc, self.half, s["crit"])
+            line = f"**{c['name']}** takes {r['through']} (SP {r['sp_used']})" + (", armor ablated" if r["ablated"] else "")
+            if r["crit"]:
+                line += f"\n☠️ **{r['crit']['name']}** +5" + (" (Mortally Wounded: automatic crit)" if r["forced_crit"] else "")
+            lines.append((f"Shot {s['n']}: " if self.multi else "") + line)
+        state, eff = combat.wound(c)
+        if landed:
+            lines.append(f"→ **{state}**" + (f" ({eff})" if eff else ""))
+        text = "\n".join(lines) or "No damage."
+        log(fight, text.replace("\n", " "))
+        save_fights()
+        await refresh(channel, self.key)
+        return text
+
+    async def after_range(self, channel):
+        """Range decided. Returns (view, (status name, value), ping content)."""
+        hits = self.hits()
+        if not hits:
+            self.done = True
+            return None, ("❌ MISS", "No damage."), None
+        miss_note = ""
+        if self.multi:
+            miss_note = "Hits: " + ", ".join(f"shot {s['n']}" for s in hits) + "\n"
+        if self.can_dodge:
+            who = "the GM" if self.npc else self.target
+            if len(hits) == 1:
+                how = (f"Roll `/check skill: Evasion`. **{hits[0]['atk']} or higher**? Press **Dodged**. "
+                       f"Lower? Press **Take it**. (Ties go to the defender: a tie is a dodge.)")
+            else:
+                how = ("Roll `/check skill: Evasion` once per shot. Tap a shot only if your Evasion is "
+                       "**equal or higher** than its attack (ties go to the defender), then **Confirm**.")
+            return (DodgeView(self), (f"🌀 {self.target.upper()} CAN DODGE (REF 8+)", miss_note + how),
+                    (lambda p: f"🌀 {p}: **{self.target}** is hit! Dodge? ({who} decides)" if p else None))
+        self.done = True
+        return None, ("✅ HIT", miss_note + await self.apply(channel)), None
+
+
+class _AtkView(discord.ui.View):
+    def __init__(self, atk: AttackState):
         super().__init__(timeout=None)
-        self.key, self.payload = key, payload
+        self.atk = atk
+
+    async def _done(self, i: discord.Interaction, name: str, value: str, view=None, ping=None):
+        e = i.message.embeds[0]
+        set_status(e, name, value)
+        await i.response.edit_message(embed=e, view=view, attachments=i.message.attachments)
+        if ping and callable(ping):
+            content = ping(self.atk.ping(i.guild))
+            if content:
+                await i.channel.send(content, reference=i.message, mention_author=False)
+
+    async def _after_range(self, i: discord.Interaction):
+        view, status, ping = await self.atk.after_range(i.channel)
+        await self._done(i, *status, view=view, ping=ping)
+
+
+class RangeView(_AtkView):
+    """GM decides Hit/Miss for range. Multi-shot: tap shots to toggle, then Confirm."""
+
+    def __init__(self, atk: AttackState):
+        super().__init__(atk)
+        if atk.multi:
+            for sh in atk.shots:
+                self.add_item(self._toggle(sh))
+            confirm = discord.ui.Button(label="Confirm", emoji="✔️", style=discord.ButtonStyle.primary, row=1)
+            confirm.callback = self._confirm
+            self.add_item(confirm)
+        else:
+            hit = discord.ui.Button(label="Hit", emoji="✅", style=discord.ButtonStyle.success)
+            miss = discord.ui.Button(label="Miss", emoji="❌", style=discord.ButtonStyle.secondary)
+            hit.callback, miss.callback = self._hit, self._miss
+            self.add_item(hit)
+            self.add_item(miss)
 
     async def _guard(self, i: discord.Interaction) -> bool:
+        if self.atk.done:
+            await i.response.send_message("This attack is already resolved.", ephemeral=True)
+            return False
         if not is_gm(i):
             await i.response.send_message(f"Only the GM ({GM_ROLE}) decides hits.", ephemeral=True)
             return False
         return True
 
-    async def _finish(self, i: discord.Interaction, name: str, value: str):
-        e = i.message.embeds[0]
-        e.remove_field(len(e.fields) - 1)
-        e.add_field(name=name, value=value, inline=False)
-        for b in self.children:
-            b.disabled = True
-        await i.response.edit_message(embed=e, view=self, attachments=i.message.attachments)
+    def _toggle(self, sh: dict):
+        b = discord.ui.Button()
 
-    @discord.ui.button(label="Hit", emoji="✅", style=discord.ButtonStyle.success)
-    async def hit(self, i: discord.Interaction, _):
-        if await self._guard(i):
-            result = await apply_attack(i.channel, self.key, self.payload)
-            await self._finish(i, "✅ HIT", result)
+        def paint():
+            b.label = f"Shot {sh['n']} ({sh['atk']}): {'HIT' if sh['hit'] else 'MISS'}"
+            b.style = discord.ButtonStyle.success if sh["hit"] else discord.ButtonStyle.secondary
 
-    @discord.ui.button(label="Miss", emoji="❌", style=discord.ButtonStyle.secondary)
-    async def miss(self, i: discord.Interaction, _):
+        async def cb(i: discord.Interaction):
+            if await self._guard(i):
+                sh["hit"] = not sh["hit"]
+                paint()
+                await i.response.edit_message(view=self)
+        paint()
+        b.callback = cb
+        return b
+
+    async def _confirm(self, i: discord.Interaction):
         if await self._guard(i):
-            await self._finish(i, "❌ MISS", "No damage.")
+            await self._after_range(i)
+
+    async def _hit(self, i: discord.Interaction):
+        if await self._guard(i):
+            self.atk.shots[0]["hit"] = True
+            await self._after_range(i)
+
+    async def _miss(self, i: discord.Interaction):
+        if await self._guard(i):
+            self.atk.shots[0]["hit"] = False
+            await self._after_range(i)
+
+
+class DodgeView(_AtkView):
+    """Target (or GM) marks which hits were dodged. One hit: Dodged / Take it. More: toggles + Confirm."""
+
+    def __init__(self, atk: AttackState):
+        super().__init__(atk)
+        hits = atk.hits()
+        if len(hits) > 1:
+            for sh in hits:
+                self.add_item(self._toggle(sh))
+            confirm = discord.ui.Button(label="Confirm", emoji="✔️", style=discord.ButtonStyle.primary, row=1)
+            confirm.callback = self._confirm
+            self.add_item(confirm)
+        else:
+            dodged = discord.ui.Button(label="Dodged", emoji="🌀", style=discord.ButtonStyle.primary)
+            take = discord.ui.Button(label="Take it", emoji="🛡️", style=discord.ButtonStyle.secondary)
+            dodged.callback, take.callback = self._dodged, self._take
+            self.add_item(dodged)
+            self.add_item(take)
+
+    async def _guard(self, i: discord.Interaction) -> bool:
+        if self.atk.done:
+            await i.response.send_message("This attack is already resolved.", ephemeral=True)
+            return False
+        if not (is_gm(i) or (self.atk.uid is not None and i.user.id == self.atk.uid)):
+            await i.response.send_message("Only the target or the GM can answer this.", ephemeral=True)
+            return False
+        return True
+
+    def _toggle(self, sh: dict):
+        b = discord.ui.Button()
+
+        def paint():
+            b.label = f"Shot {sh['n']} ({sh['atk']}): {'DODGED' if sh['dodged'] else 'HIT'}"
+            b.style = discord.ButtonStyle.primary if sh["dodged"] else discord.ButtonStyle.danger
+
+        async def cb(i: discord.Interaction):
+            if await self._guard(i):
+                sh["dodged"] = not sh["dodged"]
+                paint()
+                await i.response.edit_message(view=self)
+        paint()
+        b.callback = cb
+        return b
+
+    async def _resolve(self, i: discord.Interaction):
+        self.atk.done = True
+        result = await self.atk.apply(i.channel)
+        landed = [s for s in self.atk.hits() if not s["dodged"]]
+        name = "🌀 DODGED" if not landed else ("✅ HIT" if len(landed) == len(self.atk.hits()) else "✅ PARTLY DODGED")
+        await self._done(i, name, result)
+
+    async def _confirm(self, i: discord.Interaction):
+        if await self._guard(i):
+            await self._resolve(i)
+
+    async def _dodged(self, i: discord.Interaction):
+        if await self._guard(i):
+            self.atk.hits()[0]["dodged"] = True
+            await self._resolve(i)
+
+    async def _take(self, i: discord.Interaction):
+        if await self._guard(i):
+            await self._resolve(i)
 
 
 class DeathSaveView(discord.ui.View):
@@ -781,6 +1010,7 @@ async def init_join(i: discord.Interaction, ref: int | None = None, hp: int | No
             penalty = cs.get("penalty") or 0
         except Exception:
             pass
+    ref_given = ref
     ref = ref if ref is not None else cs.get("init")
     hp = hp if hp is not None else cs.get("max_hp")
     sp_head = sp_head if sp_head is not None else cs.get("sp_head")
@@ -792,6 +1022,8 @@ async def init_join(i: discord.Interaction, ref: int | None = None, hp: int | No
                                      ". Add them to the command (or link your sheet with `/link`).", ephemeral=True)
     c = combat.make(combat.unique_name(fight, name or i.user.display_name), ref, hp, sp_head, sp_body, body,
                     uid=i.user.id, base_penalty=penalty)
+    # REF for dodging: typed ref wins, else sheet REF Now (init bonus may include mods)
+    c["ref_stat"] = ref_given if ref_given is not None else (cs.get("ref") if cs.get("ref") is not None else ref)
     if sid and cs.get("hp") is not None and cs["hp"] != hp:
         c["hp"] = cs["hp"]  # start at current HP from the sheet
     combat.snapshot(fight)
@@ -806,12 +1038,13 @@ async def init_join(i: discord.Interaction, ref: int | None = None, hp: int | No
 @init.command(name="add", description="GM: add NPCs (rolls their Initiative)")
 @app_commands.describe(name="e.g. Bozo", ref="REF", hp="Max HP", sp_head="Head SP", sp_body="Body SP",
                        body="BODY (Death Saves)", count="How many (numbered automatically)",
-                       side="Enemy (red) or Ally (green). HP stays hidden either way")
+                       side="Enemy (red) or Ally (cyan). HP stays hidden either way",
+                       group="Share ONE Initiative roll and ONE turn (e.g. a squad of 4)")
 @app_commands.choices(side=[app_commands.Choice(name="Enemy", value="enemy"),
                             app_commands.Choice(name="Ally", value="ally")])
 async def init_add(i: discord.Interaction, name: str, ref: int, hp: int, sp_head: int = 0, sp_body: int = 0,
                    body: int = 4, count: app_commands.Range[int, 1, 20] = 1,
-                   side: str = "enemy"):
+                   side: str = "enemy", group: bool = False):
     if not await gm_only(i):
         return
     fight = await need_fight(i)
@@ -819,12 +1052,19 @@ async def init_add(i: discord.Interaction, name: str, ref: int, hp: int, sp_head
         return
     combat.snapshot(fight)
     added = []
+    gname = combat.unique_group(fight, name) if group else None
+    roll = combat.d(10) if group else None  # a group shares one Initiative roll
     for n in range(count):
-        nm = combat.unique_name(fight, f"{name} {n + 1}" if count > 1 else name)
-        c = combat.make(nm, ref, hp, sp_head, sp_body, body, npc=True)
+        base = f"{gname}{n + 1}" if gname and gname != name else (f"{name} {n + 1}" if count > 1 else name)
+        nm = combat.unique_name(fight, base)
+        c = combat.make(nm, ref, hp, sp_head, sp_body, body, npc=True, init_roll=roll)
         c["ally"] = side == "ally"
+        if gname:
+            c["group"] = gname
         combat.add(fight, c)
         added.append(f"{nm} ({c['init']})")
+    if gname:
+        added = [f"group {gname} ×{count} ({ref + roll}): " + ", ".join(a.rsplit(" (", 1)[0] for a in added)]
     log(fight, "Added " + ", ".join(added))
     save_fights()
     await i.response.send_message("Added: " + ", ".join(added), ephemeral=True)
@@ -846,7 +1086,7 @@ async def init_next(i: discord.Interaction):
     if c["uid"]:
         who = f"<@{c['uid']}>"
     else:
-        who = f"{i.user.mention} (GM) **{c['name']}**"  # NPC turn: ping the GM
+        who = f"{i.user.mention} (GM) **{unit_name(c)}**"  # NPC turn: ping the GM
     await i.response.send_message(f"▶️ Round {fight['round']}: {who}, you're up!" + ("" if not c["uid"] else f" ({c['name']})") + "\n" + tracker_text(fight))
     if c["hp"] < 1 and not c["dead"]:
         e = discord.Embed(title=f"▓▒░ DEATH SAVE // {c['name']} ░▒▓", color=DARK_RED,
@@ -926,7 +1166,8 @@ async def init_set(i: discord.Interaction, name: str, hp: int | None = None, max
             c[k] = v
     if init_value is not None:
         cur = fight["combatants"][fight["turn"]] if fight["turn"] >= 0 else None
-        c["init"], c["tb"] = init_value, []
+        for m in (combat.group_members(fight, c["group"]) if c.get("group") else [c]):
+            m["init"], m["tb"] = init_value, []
         combat.resort(fight)
         if cur:
             fight["turn"] = fight["combatants"].index(cur)
@@ -1088,8 +1329,10 @@ async def help_cmd(i: discord.Interaction):
         "otherwise add `ref hp sp_head sp_body body`.\n"
         "• `/attack ... at:<name>`: target someone. The GM presses Hit/Miss and damage is applied for you.\n"
         "  `half_armor` for melee/Martial Arts, `autofire` + `dv` for SMGs/rifles.\n"
+        "• `shots:2` = two separate attacks (ROF 2) in one roll.\n"
+        "• REF 8+ and hit? You get pinged: roll Evasion, press **Dodged** if it's equal or higher.\n"
         "• Mortally Wounded? A **Death Save** button appears on your turn.\n"
-        "• GM: `start add next hit heal set crit undo remove gm show end`"), inline=False)
+        "• GM: `start add next hit heal set crit undo remove gm show end` (`add group:True` = squad, one turn)"), inline=False)
     e.add_field(name="☠️ /crit", value="Rolls a Critical Injury. Pick **Body** or **Head**.", inline=False)
     e.add_field(name="📻 /weather", value="Night City forecast. **season** is optional (random if empty).", inline=False)
     e.set_footer(text="Not sure what to roll? Ask your GM. // " + FOOTER)

@@ -68,6 +68,7 @@ RANGES = [
     "Stats!K15",                # 7: Initiative bonus (REF + mods)
     "Stats!O16:O18",            # 8: head SP (O16), body SP (O18)
     "Stats!K21:L21",            # 9: Death Save (BODY), base penalty
+    "Stats!U4",                 # 10: REF now (for dodging: REF 8+ can dodge ranged attacks)
 ]
 
 
@@ -119,6 +120,7 @@ def _read(sheet_id: str) -> dict:
     cur_hp = _num(_cell(vr[6], 0, 0))
     combat = {
         "init": _num(_cell(vr[7], 0, 0)),
+        "ref": _num(_cell(vr[10], 0, 0)) if len(vr) > 10 else None,
         "max_hp": max_hp,
         "hp": cur_hp if cur_hp is not None else max_hp,
         "sp_head": _num(_cell(vr[8], 0, 0)) or 0,

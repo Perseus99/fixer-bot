@@ -10,12 +10,12 @@ broadcasts, Hustle, and optional character sheets read from Google Sheets.
 |---|---|
 | `/check` | Skill check. `dice:1d10+12` or `skill:Handgun` from a linked sheet. Natural 10/1 explode (Core p.130). |
 | `/dice` | Plain dice, e.g. `2d6+3`. No special rules. |
-| `/attack` | To hit + damage. 2+ sixes roll a Critical Injury. Options: `weapon`, `at` (target), `dv`, `half_armor`, `autofire`. |
+| `/attack` | To hit + damage. 2+ sixes roll a Critical Injury. Options: `weapon`, `at` (target), `dv`, `half_armor`, `autofire`, `shots` (1-4 separate attacks). REF 8+ targets get a Dodge step after a hit. |
 | `/crit` | Roll on the Critical Injury table (Body / Head). |
 | `/weather` | Night City weather as a radio broadcast, with effects table. |
 | `/hustle` | A week of Hustle using Role + Rank. |
 | `/link`, `/sheet`, `/portrait` | Link a Google Sheet, check the link, add a character picture. |
-| `/init …` | Combat tracker: `start join add next hit heal set crit undo remove gm show end`. |
+| `/init …` | Combat tracker: `start join add next hit heal set crit undo remove gm show end`. `add group:True` = NPC squad sharing one turn. |
 | `/help` | Beginner-friendly guide (only the caller sees it). |
 
 GM-only commands work for anyone with the `GM_ROLE` Discord role (default `Storyteller`) or *Manage Server*.

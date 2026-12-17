@@ -65,6 +65,11 @@ def find(fight: dict, name: str):
     return hits[0] if len(hits) == 1 else None
 
 
+def can_dodge(c: dict) -> bool:
+    """REF 8+ can dodge Ranged Attacks with Evasion (Core p.172)."""
+    return (c.get("ref_stat") if c.get("ref_stat") is not None else c["ref"]) >= 8
+
+
 def unique_name(fight: dict, name: str) -> str:
     names = {c["name"].lower() for c in fight["combatants"]}
     if name.lower() not in names:
@@ -75,9 +80,36 @@ def unique_name(fight: dict, name: str) -> str:
     return f"{name} {n}"
 
 
+def unit_key(c: dict):
+    """Grouped NPCs share one Initiative slot (table option); everyone else is their own unit."""
+    return ("g", c["group"]) if c.get("group") else ("c", id(c))
+
+
+def same_unit(a: dict | None, b: dict | None) -> bool:
+    return a is not None and b is not None and unit_key(a) == unit_key(b)
+
+
+def group_members(fight: dict, group: str) -> list:
+    return [c for c in fight["combatants"] if c.get("group") == group]
+
+
+def unique_group(fight: dict, name: str) -> str:
+    used = {c.get("group", "").lower() for c in fight["combatants"] if c.get("group")}
+    if name.lower() not in used:
+        return name
+    for letter in "BCDEFGHIJKLMNOPQRSTUVWXYZ":  # 2nd squad of the same name: "Snake Nomad B"
+        if f"{name} {letter}".lower() not in used:
+            return f"{name} {letter}"
+    return f"{name} {len(used) + 1}"
+
+
 def add(fight: dict, c: dict):
     """Add to the Initiative Queue. Ties roll again (Core p.126)."""
     current = fight["combatants"][fight["turn"]] if 0 <= fight["turn"] < len(fight["combatants"]) else None
+    if c.get("group"):
+        mates = group_members(fight, c["group"])
+        if mates:  # join the group's slot exactly (same Initiative + tie-breaks)
+            c["init"], c["tb"] = mates[0]["init"], list(mates[0]["tb"])
     fight["combatants"].append(c)
     resort(fight)
     if current:
@@ -86,17 +118,23 @@ def add(fight: dict, c: dict):
 
 def resort(fight: dict):
     cs = fight["combatants"]
+    units = {}
+    for c in cs:
+        units.setdefault(unit_key(c), []).append(c)
     while True:
-        groups = {}
-        for c in cs:
-            groups.setdefault((c["init"], tuple(c["tb"])), []).append(c)
-        tied = [g for g in groups.values() if len(g) > 1]
+        slots = {}
+        for u in units.values():
+            slots.setdefault((u[0]["init"], tuple(u[0]["tb"])), []).append(u)
+        tied = [g for g in slots.values() if len(g) > 1]
         if not tied:
             break
         for g in tied:
-            for c in g:
-                c["tb"].append(d(10))
-    cs.sort(key=lambda c: (c["init"], c["tb"]), reverse=True)
+            for u in g:
+                r = d(10)
+                for c in u:
+                    c["tb"].append(r)
+    order = sorted(units.values(), key=lambda u: (u[0]["init"], u[0]["tb"]), reverse=True)
+    cs[:] = [c for u in order for c in u]
 
 
 def remove(fight: dict, c: dict):
@@ -193,16 +231,22 @@ def autofire(total: int, dv: int, cap: int) -> dict:
 
 # ---------- turns ----------
 def next_turn(fight: dict):
+    """Advance to the next living unit. A group gets one turn (its first living member holds the marker)."""
     cs = fight["combatants"]
     if not cs:
         return None
-    for _ in range(len(cs)):
+    prev = cs[fight["turn"]] if 0 <= fight["turn"] < len(cs) else None
+    wrapped = False
+    for _ in range(len(cs) + 1):
         fight["turn"] += 1
         if fight["turn"] >= len(cs):
             fight["turn"] = 0
             fight["round"] += 1
+            wrapped = True
         if fight["round"] == 0:
             fight["round"] = 1
-        if not cs[fight["turn"]]["dead"]:
-            return cs[fight["turn"]]
+        c = cs[fight["turn"]]
+        if c["dead"] or (not wrapped and same_unit(c, prev)):
+            continue
+        return c
     return None
