@@ -1,0 +1,17 @@
+title: "[Idea] "
+body:
+  - type: markdown
+    attributes:
+      value: "Thanks for the idea! Please don't paste book text; page references are fine."
+  - type: textarea
+    id: idea
+    attributes:
+      label: What should Fixer Bot do?
+      description: The command or feature, and how you'd use it at the table.
+    validations:
+      required: true
+  - type: input
+    id: source
+    attributes:
+      label: Rules source (if any)
+      description: "Book + page, e.g. Core p.172. Say if it's a house rule."

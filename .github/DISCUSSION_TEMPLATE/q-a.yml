@@ -1,0 +1,22 @@
+title: "[Help] "
+body:
+  - type: markdown
+    attributes:
+      value: "Never post your bot token, Google key or .env file."
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you stuck on?
+      description: What you tried, and any error message.
+    validations:
+      required: true
+  - type: dropdown
+    id: host
+    attributes:
+      label: Where do you host the bot?
+      options:
+        - Oracle Cloud
+        - My own PC
+        - Other
+    validations:
+      required: true

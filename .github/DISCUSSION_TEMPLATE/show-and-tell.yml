@@ -1,0 +1,9 @@
+title: "[Show] "
+body:
+  - type: textarea
+    id: show
+    attributes:
+      label: Show us your table or setup
+      description: Screenshots, NET maps, custom tweaks, stories.
+    validations:
+      required: true
