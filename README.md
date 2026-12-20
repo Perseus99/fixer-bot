@@ -15,7 +15,7 @@ broadcasts, Hustle, and optional character sheets read from Google Sheets.
 | `/weather` | Night City weather as a radio broadcast, with effects table. |
 | `/hustle` | A week of Hustle using Role + Rank. |
 | `/link`, `/sheet`, `/portrait` | Link a Google Sheet, check the link, add a character picture. |
-| `/init …` | Combat tracker: `start join add next hit heal set crit undo remove gm show end`. `add group:True` = NPC squad sharing one turn. |
+| `/init …` | Combat tracker: `start join add next hit heal set crit undo remove gm show end`. `add group:True` = NPC squad sharing one turn; `add join_group:` adds a member with its own stats (e.g. a lieutenant); `remove whole_group:True` removes a squad. |
 | `/net …` | NET Architecture map as a neon image: `new` (Core random generator, house-rule sizes Tiny–Large with a chosen goal floor, or blank; branches can loop back), `set branch reveal move status gm show end`. |
 | `/luck …` | GM LUCK tracker: pinned panel with a button per player (up to 5), logs each spend (+2 before / reroll after), Undo, New session refill (Core p.70), `log` by session. |
 | `/help` | Beginner-friendly guide (only the caller sees it). |

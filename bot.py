@@ -1290,23 +1290,56 @@ async def init_join(i: discord.Interaction, ref: int | None = None, hp: int | No
     await refresh(i.channel, str(i.channel_id))
 
 
+def group_names(fight: dict) -> list:
+    return list(dict.fromkeys(c["group"] for c in fight["combatants"] if c.get("group")))
+
+
+async def group_auto(i: discord.Interaction, current: str):
+    fight = fight_of(i)
+    if not fight:
+        return []
+    return [app_commands.Choice(name=g, value=g) for g in group_names(fight) if current.lower() in g.lower()][:25]
+
+
 @init.command(name="add", description="GM: add NPCs (rolls their Initiative)")
+@app_commands.autocomplete(join_group=group_auto)
 @app_commands.describe(name="e.g. Bozo", ref="REF", hp="Max HP", sp_head="Head SP", sp_body="Body SP",
                        body="BODY (Death Saves)", count="How many (numbered automatically)",
                        side="Enemy (red) or Ally (cyan). HP stays hidden either way",
-                       group="Share ONE Initiative roll and ONE turn (e.g. a squad of 4)")
+                       group="Share ONE Initiative roll and ONE turn (e.g. a squad of 4)",
+                       join_group="Add to an existing group: own stats, shares its Initiative + turn (e.g. a lieutenant)")
 @app_commands.choices(side=[app_commands.Choice(name="Enemy", value="enemy"),
                             app_commands.Choice(name="Ally", value="ally")])
 async def init_add(i: discord.Interaction, name: str, ref: int, hp: int, sp_head: int = 0, sp_body: int = 0,
                    body: int = 4, count: app_commands.Range[int, 1, 20] = 1,
-                   side: str = "enemy", group: bool = False):
+                   side: str = "enemy", group: bool = False, join_group: str | None = None):
     if not await gm_only(i):
         return
     fight = await need_fight(i)
     if not fight:
         return
+    mates = []
+    if join_group:
+        mates = next((combat.group_members(fight, g) for g in group_names(fight)
+                      if g.lower() == join_group.strip().lower()), [])
+        if not mates:
+            return await i.response.send_message(f"No group `{join_group}` in the fight.", ephemeral=True)
     combat.snapshot(fight)
     added = []
+    if mates:  # joins the group's Initiative slot and side; keeps its own stats
+        gname = mates[0]["group"]
+        for n in range(count):
+            nm = combat.unique_name(fight, f"{name} {n + 1}" if count > 1 else name)
+            c = combat.make(nm, ref, hp, sp_head, sp_body, body, npc=True, init_roll=mates[0]["roll"])
+            c["ally"] = mates[0].get("ally", False)
+            c["group"] = gname
+            combat.add(fight, c)
+            added.append(nm)
+        added = [", ".join(added) + f" to group {gname} ({mates[0]['init']})"]
+        log(fight, "Added " + ", ".join(added))
+        save_fights()
+        await i.response.send_message("Added: " + ", ".join(added), ephemeral=True)
+        return await refresh(i.channel, str(i.channel_id))
     gname = combat.unique_group(fight, name) if group else None
     roll = combat.d(10) if group else None  # a group shares one Initiative roll
     for n in range(count):
@@ -1486,9 +1519,10 @@ async def init_undo(i: discord.Interaction):
     await refresh(i.channel, str(i.channel_id))
 
 
-@init.command(name="remove", description="GM: remove someone from the fight")
+@init.command(name="remove", description="GM: remove someone (or their whole group) from the fight")
+@app_commands.describe(whole_group="Remove everyone in this combatant's group (e.g. the squad drives off)")
 @app_commands.autocomplete(name=name_auto)
-async def init_remove(i: discord.Interaction, name: str):
+async def init_remove(i: discord.Interaction, name: str, whole_group: bool = False):
     if not await gm_only(i):
         return
     fight = await need_fight(i)
@@ -1497,11 +1531,16 @@ async def init_remove(i: discord.Interaction, name: str):
     c = combat.find(fight, name)
     if not c:
         return await i.response.send_message(f"No `{name}` in the fight.", ephemeral=True)
+    gone = combat.group_members(fight, c["group"]) if whole_group and c.get("group") else [c]
     combat.snapshot(fight)
-    combat.remove(fight, c)
-    log(fight, f"{c['name']} left the fight")
+    for x in gone:
+        combat.remove(fight, x)
+    names = ", ".join(x["name"] for x in gone)
+    what = f"group {c['group']} ({names})" if len(gone) > 1 or (whole_group and c.get("group")) else c["name"]
+    log(fight, f"{what} left the fight")
     save_fights()
-    await i.response.send_message(f"Removed {c['name']}.", ephemeral=True)
+    note = "" if not whole_group or c.get("group") else f" ({c['name']} isn't in a group.)"
+    await i.response.send_message(f"Removed {what}.{note}", ephemeral=True)
     await refresh(i.channel, str(i.channel_id))
 
 
@@ -2088,7 +2127,7 @@ async def help_cmd(i: discord.Interaction):
         "• `shots:2` = two separate attacks (ROF 2) in one roll.\n"
         "• REF 8+ (or GM `/init set can_dodge`) and hit? You get pinged: roll Evasion, press **Dodged** if it's equal or higher.\n"
         "• Mortally Wounded? A **Death Save** button appears on your turn.\n"
-        "• GM: `start add next hit heal set crit undo remove gm show end` (`add group:True` = squad, one turn)"), inline=False)
+        "• GM: `start add next hit heal set crit undo remove gm show end` (`add group:True` = squad, one turn; `add join_group:` = lieutenant with own stats in that squad; `remove whole_group:True`)"), inline=False)
     e.add_field(name="⭐ Role Abilities", value=(
         "Also on `/check skill:`. Pick the ⭐ entries: Interface, Charismatic Impact, Credibility, "
         "Backup, Haggle, Tech Expertise, Medtech. Ranks come from your sheet (or add `rank:`)."), inline=False)
