@@ -12,6 +12,7 @@ from dotenv import load_dotenv
 import combat
 import dice
 import hustle as hustle_tbl
+import luck as luck_db
 import netmap
 import sheets
 
@@ -34,6 +35,9 @@ class Bot(discord.Client):
         self.tree = app_commands.CommandTree(self)
 
     async def setup_hook(self):
+        for key, t in LUCK.items():  # keep LUCK panel buttons working after a restart
+            if t.get("msg_id"):
+                self.add_view(LuckView(key), message_id=t["msg_id"])
         if GUILD_ID:
             g = discord.Object(id=int(GUILD_ID))
             self.tree.copy_global_to(guild=g)
@@ -1826,6 +1830,221 @@ async def net_end(i: discord.Interaction):
 bot.tree.add_command(net)
 
 
+# ---------- LUCK tracker (GM) ----------
+LUCK = luck_db.load_all()
+luck = app_commands.Group(name="luck", description="LUCK tracker (GM)")
+
+
+def save_luck():
+    luck_db.save_all(LUCK)
+
+
+def luck_embed(t: dict) -> discord.Embed:
+    rows = [f"`{p['name'][:14]:<14}` {luck_db.bar(p['cur'], p['max'])} **{p['cur']}/{p['max']}**"
+            for p in t["players"]] or ["*No players yet. `/luck add name max`*"]
+    e = discord.Embed(title=f"🍀 LUCK TRACKER // SESSION {t['session']}", color=YELLOW, description="\n".join(rows))
+    rec = luck_db.recent(t)
+    e.add_field(name="Recent (this session)", value="\n".join(luck_db.line(x) for x in rec) or "*Nothing spent yet.*",
+                inline=False)
+    e.set_footer(text=f"{FOOTER} // LUCK refills each session (Core p.70) // /luck log for full history")
+    return e
+
+
+class LuckView(discord.ui.View):
+    """Pinned panel: one button per player + Undo + New session. Custom ids survive restarts."""
+
+    def __init__(self, key: str):
+        super().__init__(timeout=None)
+        self.key = key
+        t = LUCK.get(key) or luck_db.new_tracker()
+        for n, p in enumerate(t["players"]):
+            b = discord.ui.Button(label=f"{p['name'][:20]} ({p['cur']})", emoji="🍀", row=n // 3,
+                                  style=discord.ButtonStyle.primary if p["cur"] else discord.ButtonStyle.secondary,
+                                  custom_id=f"luck:{key}:p:{p['name'][:60]}")
+            b.callback = self._spend_cb(p["name"])
+            self.add_item(b)
+        u = discord.ui.Button(label="Undo", emoji="↩", row=2, style=discord.ButtonStyle.secondary,
+                              custom_id=f"luck:{key}:undo")
+        u.callback = self.undo
+        s = discord.ui.Button(label="New session", emoji="🔄", row=2, style=discord.ButtonStyle.success,
+                              custom_id=f"luck:{key}:new")
+        s.callback = self.new
+        self.add_item(u)
+        self.add_item(s)
+
+    def _spend_cb(self, name: str):
+        async def cb(i: discord.Interaction):
+            if not await gm_only(i):
+                return
+            t = LUCK.get(self.key)
+            p = luck_db.find(t, name) if t else None
+            if not p:
+                return await i.response.send_message("That player isn't on the tracker anymore.", ephemeral=True)
+            if p["cur"] < 1:
+                return await i.response.send_message(f"**{p['name']}** has no LUCK left this session.", ephemeral=True)
+            await i.response.send_message(f"**{p['name']}** has {p['cur']}/{p['max']} LUCK. How is it used?",
+                                          view=LuckModeView(self.key, p["name"]), ephemeral=True)
+        return cb
+
+    async def undo(self, i: discord.Interaction):
+        if not await gm_only(i):
+            return
+        t = LUCK.get(self.key)
+        e = luck_db.undo(t) if t else None
+        if not e:
+            return await i.response.send_message("Nothing to undo this session.", ephemeral=True)
+        save_luck()
+        await i.response.send_message(f"↩ Undone: {luck_db.line(e)}", ephemeral=True)
+        await luck_refresh(i.channel, self.key)
+
+    async def new(self, i: discord.Interaction):
+        if not await gm_only(i):
+            return
+        t = LUCK.get(self.key)
+        if not t:
+            return await i.response.send_message("No tracker here.", ephemeral=True)
+        luck_db.new_session(t)
+        save_luck()
+        await i.response.send_message(f"🔄 Session {t['session']} started. Everyone is back to max LUCK.",
+                                      ephemeral=True)
+        await luck_refresh(i.channel, self.key)
+
+
+class LuckModeView(discord.ui.View):
+    def __init__(self, key: str, name: str):
+        super().__init__(timeout=300)
+        self.key, self.name = key, name
+
+    @discord.ui.button(label="+2 before roll", emoji="➕", style=discord.ButtonStyle.primary)
+    async def before(self, i: discord.Interaction, button):
+        await i.response.send_modal(LuckModal(self.key, self.name, "before"))
+
+    @discord.ui.button(label="Reroll after", emoji="🔁", style=discord.ButtonStyle.primary)
+    async def reroll(self, i: discord.Interaction, button):
+        await i.response.send_modal(LuckModal(self.key, self.name, "reroll"))
+
+
+class LuckModal(discord.ui.Modal):
+    def __init__(self, key: str, name: str, mode: str):
+        super().__init__(title=f"{name[:28]}: {luck_db.MODES[mode]}")
+        self.key, self.name, self.mode = key, name, mode
+        self.pts = discord.ui.TextInput(label="Points", default="1", max_length=2)
+        self.why = discord.ui.TextInput(label="Used for", placeholder="e.g. Handgun shot at the Legion officer",
+                                        max_length=200, required=False)
+        self.add_item(self.pts)
+        self.add_item(self.why)
+
+    async def on_submit(self, i: discord.Interaction):
+        t = LUCK.get(self.key)
+        if not t:
+            return await i.response.send_message("No tracker here anymore.", ephemeral=True)
+        try:
+            pts = int(str(self.pts.value).strip())
+        except ValueError:
+            return await i.response.send_message("Points must be a number.", ephemeral=True)
+        ok, msg = luck_db.spend(t, self.name, pts, self.mode, str(self.why.value))
+        if not ok:
+            return await i.response.send_message(msg, ephemeral=True)
+        save_luck()
+        await i.response.send_message(f"🍀 {msg}", ephemeral=True)
+        await luck_refresh(i.channel, self.key)
+
+
+async def luck_refresh(channel, key: str, repost: bool = False):
+    """Edit the pinned panel in place (buttons rebuilt), or post + pin a new one."""
+    t = LUCK.get(key)
+    if not t or channel is None:
+        return
+    view = LuckView(key)
+    if t.get("msg_id") and not repost:
+        try:
+            await channel.get_partial_message(t["msg_id"]).edit(embed=luck_embed(t), view=view)
+            bot.add_view(view, message_id=t["msg_id"])
+            return
+        except discord.HTTPException:
+            pass
+    if t.get("msg_id"):
+        try:
+            await channel.get_partial_message(t["msg_id"]).delete()
+        except discord.HTTPException:
+            pass
+    msg = await channel.send(embed=luck_embed(t), view=view)
+    t["msg_id"] = msg.id
+    save_luck()
+    bot.add_view(view, message_id=msg.id)
+    try:
+        await msg.pin()
+    except discord.HTTPException:
+        pass
+
+
+async def luck_name_auto(i: discord.Interaction, current: str):
+    t = LUCK.get(str(i.channel_id))
+    if not t:
+        return []
+    return [app_commands.Choice(name=p["name"], value=p["name"])
+            for p in t["players"] if current.lower() in p["name"].lower()][:25]
+
+
+@luck.command(name="add", description="GM: add a player to the LUCK tracker (or change their max)")
+@app_commands.describe(name="Character or player name (free text)", max="Their LUCK STAT")
+async def luck_add(i: discord.Interaction, name: str, max: app_commands.Range[int, 1, 10]):
+    if not await gm_only(i):
+        return
+    key = str(i.channel_id)
+    t = LUCK.setdefault(key, luck_db.new_tracker())
+    msg = luck_db.add(t, name, max)
+    save_luck()
+    await i.response.send_message(msg, ephemeral=True)
+    await luck_refresh(i.channel, key)
+
+
+@luck.command(name="remove", description="GM: remove a player from the LUCK tracker (log is kept)")
+@app_commands.autocomplete(name=luck_name_auto)
+async def luck_remove(i: discord.Interaction, name: str):
+    if not await gm_only(i):
+        return
+    key = str(i.channel_id)
+    t = LUCK.get(key)
+    if not t or not luck_db.remove(t, name):
+        return await i.response.send_message(f"No `{name}` on this tracker.", ephemeral=True)
+    save_luck()
+    await i.response.send_message(f"Removed **{name}**. Their log entries are kept.", ephemeral=True)
+    await luck_refresh(i.channel, key)
+
+
+@luck.command(name="panel", description="GM: post (or re-post) the pinned LUCK panel here")
+async def luck_panel(i: discord.Interaction):
+    if not await gm_only(i):
+        return
+    key = str(i.channel_id)
+    LUCK.setdefault(key, luck_db.new_tracker())
+    save_luck()
+    await i.response.send_message("🍀 LUCK panel posted.", ephemeral=True)
+    await luck_refresh(i.channel, key, repost=True)
+
+
+@luck.command(name="log", description="GM: full LUCK log, split by session (only you see it)")
+@app_commands.describe(name="Only this player", session="Only this session number")
+@app_commands.autocomplete(name=luck_name_auto)
+async def luck_log(i: discord.Interaction, name: str | None = None,
+                   session: app_commands.Range[int, 1, 999] | None = None):
+    if not await gm_only(i):
+        return
+    t = LUCK.get(str(i.channel_id))
+    text = luck_db.full_log(t, name, session) if t else ""
+    if not text:
+        return await i.response.send_message("No LUCK spent yet (for that filter).", ephemeral=True)
+    if len(text) <= 1900:
+        return await i.response.send_message(f"```\n{text}\n```", ephemeral=True)
+    import io
+    f = discord.File(io.BytesIO(text.encode()), filename="luck-log.txt")
+    await i.response.send_message("Full LUCK log:", file=f, ephemeral=True)
+
+
+bot.tree.add_command(luck)
+
+
 async def at_auto(i: discord.Interaction, current: str):
     return await name_auto(i, current)
 
@@ -1874,6 +2093,7 @@ async def help_cmd(i: discord.Interaction):
         "Also on `/check skill:`. Pick the ⭐ entries: Interface, Charismatic Impact, Credibility, "
         "Backup, Haggle, Tech Expertise, Medtech. Ranks come from your sheet (or add `rank:`)."), inline=False)
     e.add_field(name="🕸️ /net", value="NET map for Netrunners. The GM builds and reveals it; `/net show` re-posts it.", inline=False)
+    e.add_field(name="🍀 /luck", value="GM only: LUCK tracker panel. `add` players, press a name to log a spend, Undo, New session refill, `log` for history.", inline=False)
     e.add_field(name="☠️ /crit", value="Rolls a Critical Injury. Pick **Body** or **Head**.", inline=False)
     e.add_field(name="📻 /weather", value="Night City forecast. **season** is optional (random if empty).", inline=False)
     e.set_footer(text="Not sure what to roll? Ask your GM. // " + FOOTER)

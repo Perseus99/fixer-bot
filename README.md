@@ -17,6 +17,7 @@ broadcasts, Hustle, and optional character sheets read from Google Sheets.
 | `/link`, `/sheet`, `/portrait` | Link a Google Sheet, check the link, add a character picture. |
 | `/init …` | Combat tracker: `start join add next hit heal set crit undo remove gm show end`. `add group:True` = NPC squad sharing one turn. |
 | `/net …` | NET Architecture map as a neon image: `new` (Core random generator, house-rule sizes Tiny–Large with a chosen goal floor, or blank; branches can loop back), `set branch reveal move status gm show end`. |
+| `/luck …` | GM LUCK tracker: pinned panel with a button per player (up to 5), logs each spend (+2 before / reroll after), Undo, New session refill (Core p.70), `log` by session. |
 | `/help` | Beginner-friendly guide (only the caller sees it). |
 
 GM-only commands work for anyone with the `GM_ROLE` Discord role (default `Storyteller`) or *Manage Server*.
@@ -47,9 +48,11 @@ GM-only commands work for anyone with the `GM_ROLE` Discord role (default `Story
 | `dice.py` | Dice parsing, exploding d10, crit tables, weather tables |
 | `combat.py` | Initiative, damage/armor, wound states, Death Saves, autofire (pure logic) |
 | `hustle.py` | Hustle tables |
+| `netmap.py` | NET map generator and image renderer |
+| `luck.py` | LUCK tracker pools and log |
 | `sheets.py` | Read-only Google Sheets access |
 
-Runtime files (`.env`, `google-key.json`, `links.json`, `fights.json`, `portraits/`) are git-ignored.
+Runtime files (`.env`, `google-key.json`, `links.json`, `fights.json`, `nets.json`, `luck.json`, `portraits/`) are git-ignored.
 
 ## Contributing
 

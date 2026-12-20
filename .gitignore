@@ -16,3 +16,5 @@ __pycache__/
 venv/
 .venv/
 nets.json
+luck.json
+luck.json.tmp
